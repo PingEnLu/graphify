@@ -14394,9 +14394,10 @@ def _redirect_construction_calls_to_constructors(
     if not ctor_of_class:
         return
 
-    existing_calls = {
-        (e["source"], e["target"]) for e in all_edges if e.get("relation") == "calls"
-    }
+    def site(edge: dict, target: str) -> tuple:
+        return edge["source"], target, edge.get("source_file"), edge.get("source_location")
+
+    existing_calls = {site(e, e["target"]) for e in all_edges if e.get("relation") == "calls"}
     dropped: list[int] = []
     for i, e in enumerate(all_edges):
         if e.get("relation") != "calls":
@@ -14406,14 +14407,15 @@ def _redirect_construction_calls_to_constructors(
             # No explicit constructor to move onto, or the move would make the
             # constructor call itself (a self-loop); leave the class edge as is.
             continue
-        if (e["source"], ctor) in existing_calls:
-            # A direct caller -> constructor call already exists (an explicit
-            # `__init__`/`initialize` call, or a second construction of the same
-            # class by this caller); drop the class edge rather than duplicate it.
+        if site(e, ctor) in existing_calls:
+            # That line already calls the constructor (an explicit `__init__`/
+            # `initialize`); drop the class edge rather than duplicate it. A second
+            # construction on another line is a call site of its own: the build
+            # folds it into `also_seen`, as it does for every other call.
             dropped.append(i)
             continue
         e["target"] = ctor
-        existing_calls.add((e["source"], ctor))
+        existing_calls.add(site(e, ctor))
     for i in reversed(dropped):
         del all_edges[i]
 

@@ -135,3 +135,39 @@ def test_self_construction_does_not_become_a_self_loop(tmp_path: Path) -> None:
     assert ("build()", ".__init__()") in calls
     assert (".__init__()", "Node") in calls
     assert (".__init__()", ".__init__()") not in calls
+
+
+# A function that builds two boxes. The JS/TS and Ruby extractors record one call
+# per caller and callee whatever is called, so there is no second line to keep.
+_PAIRS = {
+    "python": "\ndef pair():\n    a = Box(1)\n    b = Box(2)\n    return a, b\n",
+    "php": "function pair() {\n  $a = new Box(1);\n  $b = new Box(2);\n  return [$a, $b];\n}\n",
+}
+
+
+@pytest.mark.parametrize("lang", sorted(_PAIRS))
+def test_every_construction_in_a_function_keeps_its_line(tmp_path: Path, lang: str) -> None:
+    # Only the first one was moved, the rest were dropped. A class without a
+    # constructor of its own kept them all.
+    name, body, ctor = _CASES[lang]
+    source = tmp_path / name
+    source.write_text(body + _PAIRS[lang], encoding="utf-8")
+    result = extract([source], cache_root=tmp_path / "graphify-out", parallel=False)
+    label = {n["id"]: n["label"] for n in result["nodes"]}
+    found = [e["source_location"] for e in result["edges"]
+             if e["relation"] == "calls" and (label[e["source"]], label[e["target"]]) == ("pair()", ctor)]
+    lines = (body + _PAIRS[lang]).splitlines()
+    assert found == [f"L{place + 1}" for place, line in enumerate(lines) if line.lstrip(" $").startswith(("a =", "b ="))]
+
+
+def test_a_line_that_calls_the_constructor_itself_stays_one_edge(tmp_path: Path) -> None:
+    source = tmp_path / "again.py"
+    source.write_text(
+        "class Box:\n    def __init__(self, v):\n        self.v = v\n\n"
+        "def reset(box):\n    Box.__init__(box, Box(1))\n",
+        encoding="utf-8",
+    )
+    result = extract([source], cache_root=tmp_path / "graphify-out", parallel=False)
+    label = {n["id"]: n["label"] for n in result["nodes"]}
+    assert [(label[e["source"]], label[e["target"]]) for e in result["edges"] if e["relation"] == "calls"] == [
+        ("reset()", ".__init__()")]
