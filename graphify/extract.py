@@ -10642,6 +10642,7 @@ def _resolve_c_include_edges(
     """
     if not edges or not resolution_nodes:
         return
+    from .build import _is_file_node_label
 
     headers_by_basename: dict[str, list[tuple[dict, str]]] = {}
     headers_by_basename_ci: dict[str, list[tuple[dict, str]]] = {}
@@ -10656,7 +10657,9 @@ def _resolve_c_include_edges(
         sf_p = Path(sf_str)
         if sf_p.suffix.lower() not in _C_FAMILY_HEADER_EXTS:
             continue
-        if n.get("label") != sf_p.name:
+        # Two `regs.h` are saved as `a/regs.h` and `b/regs.h`, and an
+        # incremental run reads the unchanged ones from the saved graph.
+        if not _is_file_node_label(n.get("label"), sf_str):
             continue
         if not n.get("id"):
             continue
