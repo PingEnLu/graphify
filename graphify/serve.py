@@ -1,5 +1,6 @@
 # MCP stdio server - exposes graph query tools to Claude and other agents
 from __future__ import annotations
+import itertools
 import json
 import math
 import os
@@ -16,7 +17,7 @@ import networkx as nx
 from networkx.readwrite import json_graph
 from graphify.paths import consumed, read_graph_json
 from graphify.security import sanitize_label, check_graph_file_size_cap, _CONTROL_CHAR_RE
-from graphify.build import _CONFIDENCE_RANK, edge_datas, edge_evidence, has_parallel_links
+from graphify.build import _CONFIDENCE_RANK, _GENERIC_RELATIONS, edge_datas, edge_evidence, has_parallel_links
 from graphify.paths import default_graph_json as _default_graph_json, _is_test_path
 
 try:
@@ -1647,6 +1648,29 @@ def _dfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], lis
     return {ids[i] for i in visited}, [(ids[u], ids[v]) for u, v in edges_seen]
 
 
+def _edges_of_each(G: nx.Graph, seeds: list[str], edges: list[tuple], nodes: set[str]) -> list[tuple]:
+    """The edges at the *seeds*: those that join two of them, then one of each in
+    turn, so that a hub does not take all the room, and a mere mention after a call
+    or a base class. Left out are membership, or a class would fill the room with
+    its own methods, and `import re`, unless `re` is a seed too."""
+    joining: list[tuple] = []
+    of_each: dict[str, tuple[list[tuple], list[tuple]]] = {seed: ([], []) for seed in seeds}
+    for u, v in edges:
+        seed, other = (u, v) if u in of_each else (v, u)
+        if seed not in of_each or other not in nodes:
+            continue
+        relations = {d.get("relation") for d in edge_datas(G, u, v)}
+        is_outside = relations <= {"imports", "imports_from"} and not G.nodes[other].get("source_file")
+        if relations <= _TYPE_MEMBER_RELATIONS:
+            continue
+        if other in of_each:
+            joining.append((u, v))
+        elif not is_outside:
+            of_each[seed][relations <= _GENERIC_RELATIONS].append((u, v))
+    turns = itertools.zip_longest(*(telling + mentions for telling, mentions in of_each.values()))
+    return joining + [edge for turn in turns for edge in turn if edge]
+
+
 def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_budget: int = 2000, *, seeds: list[str] | None = None, scores: dict[str, float] | None = None) -> str:
     """Render subgraph as text, cutting at token_budget (approx 3 chars/token).
 
@@ -1793,7 +1817,7 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
     node_chars = sum(len(l) + 1 for l in node_lines)
     total_nodes = len(node_lines)
 
-    def _edge_lines() -> list[str]:
+    def _edge_lines(edges: list[tuple]) -> list[str]:
         out: list[str] = []
         for u, v in edges:
             if u in nodes and v in nodes:
@@ -1836,11 +1860,20 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
         return out
 
     if node_chars - 1 > char_budget and total_nodes:
-        # The char budget runs out inside the node block, so no EDGE line can
-        # reach the output or the shown-node count. Decide truncation from the
-        # node block alone instead of rendering every edge first (the old path
-        # built them all and then cut above them).
-        node_block = "\n".join(node_lines)
+        # The char budget runs out inside the node block. Decide truncation from
+        # that alone instead of rendering every edge first (the old path built
+        # them all and then cut above them). Only what the seeds are related to
+        # goes before the nodes around them, for up to half of the room: else the
+        # answer would list names and not one relation.
+        room = (char_budget - sum(len(line) + 1 for line in node_lines[:len(seed_hits)])) // 2
+        related: list[str] = []
+        all_related = _edge_lines(_edges_of_each(G, seed_hits, edges, nodes))
+        for line in all_related:
+            room -= len(line) + 1
+            if room < 0:
+                break
+            related.append(line)
+        node_block = "\n".join(node_lines[:len(seed_hits)] + related + node_lines[len(seed_hits):])
         cut_at = node_block[:char_budget].rfind("\n")
         cut_at = cut_at if cut_at > 0 else char_budget
         # Never cut the seed nodes: they render first, so if the budget lands
@@ -1862,8 +1895,10 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             edge_present = any(u in nodes and v in nodes for u, v in edges)
             output_len = node_chars if edge_present else node_chars - 1
             full_budget = (min(node_chars, output_len) + 2) // 3
+            shown_edges = (f"and {len(related)} of {len(all_related)} relations of the matched nodes, "
+                           "not counting membership and outside imports ")
             return (
-                f"[!] TRUNCATED: showing {shown_nodes} of {total_nodes} nodes "
+                f"[!] TRUNCATED: showing {shown_nodes} of {total_nodes} nodes {shown_edges if all_related else ''}"
                 f"(~{token_budget}-token budget). The answer may be among the "
                 f"{cut_count} cut nodes — raise the token budget to {full_budget} to get "
                 f"all {total_nodes} (CLI: --budget {full_budget}, MCP: "
@@ -1873,7 +1908,7 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget)"
             )
 
-    lines = node_lines + _edge_lines()
+    lines = node_lines + _edge_lines(edges)
     output = "\n".join(lines)
     if len(output) > char_budget:
         cut_at = output[:char_budget].rfind("\n")
