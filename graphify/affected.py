@@ -38,6 +38,11 @@ DEFAULT_AFFECTED_RELATIONS = (
     # symbol node. The reverse walk follows `defines` from the symbol back to
     # its defining file and then continues through `imports` to consumers.
     "defines",
+    # `instantiates` — a Verilog/SystemVerilog module placing another module
+    # inside it (and DreamMaker's `new /type`). No other edge connects two
+    # modules, so without it `affected "<module>"` found the defining file and
+    # none of the parents that contain the module.
+    "instantiates",
     "requires",
 )
 
