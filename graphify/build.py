@@ -621,6 +621,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".dart": "dart", ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".v": "verilog", ".vh": "verilog", ".sv": "verilog", ".svh": "verilog",
 }
 
 
@@ -2430,9 +2431,18 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 # (unknown ext, e.g. a manifest) is never mistaken for a phantom.
                 # A .liquid file legitimately references assets of other languages
                 # (assets/x.js); the Liquid extractor only emits file-verified edges.
+                # C and JS/TS import a Verilog file by its path and suffix
+                # (`#include "defs.vh"`, `import top from './top.v?raw'`). An include
+                # that was not found has only the stem of its name as the target.
+                metadata = attrs.get("metadata")
+                raw_include = str(metadata.get("raw_include") or "") if isinstance(metadata, dict) else ""
+                by_path = (
+                    tgt_fam == "verilog" and src_fam in ("c", "js") and _edge_rel != "references"
+                    and (not raw_include or raw_include.lower().endswith(tgt_ext))
+                )
                 if (
                     src_fam is not None and tgt_fam is not None and src_fam != tgt_fam
-                    and src_fam != "liquid"
+                    and src_fam != "liquid" and not by_path
                 ):
                     continue
         # A file-level import or re-export cannot carry useful connectivity when

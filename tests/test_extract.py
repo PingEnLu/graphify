@@ -374,6 +374,78 @@ def test_extract_does_not_rewire_unresolved_base_to_other_language_class(tmp_pat
     assert not target.get("source_file")
 
 
+def _instantiation_targets(result, parent):
+    node_by_id = {node["id"]: node for node in result["nodes"]}
+    return [
+        node_by_id[edge["target"]] for edge in result["edges"]
+        if edge["relation"] == "instantiates" and node_by_id[edge["source"]]["label"] == parent
+    ]
+
+
+@pytest.mark.parametrize("name, text", [
+    ("model/uart.py", "class uart:\n    pass\n"),
+    ("model/uart.cpp", "class uart { int id; };\n"),
+    ("web/uart.ts", "export class uart { id: number = 1; }\n"),
+])
+def test_extract_does_not_rewire_verilog_instance_to_other_language_class(tmp_path, name, text):
+    """`uart u_uart ();` places a hardware module. When the module itself is not
+    in the corpus (a vendor or generated block), a software class that shares
+    its name, such as a reference model, is not that module (#2207)."""
+    rtl = tmp_path / "rtl/top.sv"
+    software = tmp_path / name
+    rtl.parent.mkdir(parents=True)
+    software.parent.mkdir(parents=True)
+    rtl.write_text("module top;\n  uart u_uart ();\nendmodule\n", encoding="utf-8")
+    software.write_text(text, encoding="utf-8")
+
+    result = extract([rtl, software], cache_root=tmp_path, root=tmp_path)
+    targets = _instantiation_targets(result, "top")
+
+    assert [target["label"] for target in targets] == ["uart"]
+    assert not targets[0].get("source_file")
+
+
+@pytest.mark.parametrize("name", ["uart.v", "uart.sv", "uart.vh", "uart.svh"])
+def test_extract_rewires_instance_across_verilog_extensions(tmp_path, name):
+    """Control: every Verilog/SystemVerilog extension is one family, so an
+    instance still reaches its module when the two files differ in suffix."""
+    rtl = tmp_path / "rtl/top.sv"
+    module = tmp_path / "ip" / name
+    rtl.parent.mkdir(parents=True)
+    module.parent.mkdir(parents=True)
+    rtl.write_text("module top;\n  uart u_uart ();\nendmodule\n", encoding="utf-8")
+    module.write_text("module uart;\nendmodule\n", encoding="utf-8")
+
+    result = extract([rtl, module], cache_root=tmp_path, root=tmp_path)
+    targets = _instantiation_targets(result, "top")
+
+    assert [target.get("source_file") for target in targets] == [f"ip/{name}"]
+
+
+@pytest.mark.parametrize("name, text", [
+    ("app/Model.java", "public class Model extends uart { }\n"),
+    ("app/Model.cs", "class Model : uart { }\n"),
+    ("app/Model.swift", "class Model: uart { }\n"),
+    ("app/model.py", "from hw import uart\n\nclass Model(uart):\n    pass\n"),
+])
+def test_extract_does_not_rewire_software_class_to_verilog_module(tmp_path, name, text):
+    """The other direction: a base class from a library that is not in the corpus
+    is no hardware module, though the only definition of that name is one."""
+    rtl = tmp_path / "rtl/uart.sv"
+    software = tmp_path / name
+    rtl.parent.mkdir(parents=True)
+    software.parent.mkdir(parents=True)
+    rtl.write_text("module uart;\nendmodule\n", encoding="utf-8")
+    software.write_text(text, encoding="utf-8")
+
+    result = extract([rtl, software], cache_root=tmp_path, root=tmp_path)
+    node_by_id = {node["id"]: node for node in result["nodes"]}
+    bases = [node_by_id[edge["target"]] for edge in result["edges"] if edge["relation"] == "inherits"]
+
+    assert [base["label"] for base in bases] == ["uart"]
+    assert not bases[0].get("source_file")
+
+
 def test_extract_does_not_rewire_csharp_base_to_other_language_class(tmp_path):
     """A C# base stub has no origin file. It still must not bind to a TS class."""
     service = tmp_path / "services/User.cs"

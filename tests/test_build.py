@@ -1757,7 +1757,7 @@ def test_edge_lang_family_mirrors_lang_family_by_ext():
 
     Note: this pins build to _LANG_FAMILY_BY_EXT, not to the full parser
     registry. Languages dispatched by extract but absent from _LANG_FAMILY_BY_EXT
-    (Fortran, OCaml, Lisp, Verilog, Pascal, Terraform, Apex, ...) are still
+    (Fortran, OCaml, Lisp, Pascal, Terraform, Apex, ...) are still
     unguarded; closing that is a separate follow-up on _LANG_FAMILY_BY_EXT."""
     from graphify.build import _EDGE_LANG_FAMILY
     from graphify.extract import _LANG_FAMILY_BY_EXT
@@ -1794,6 +1794,52 @@ def test_cross_language_import_into_dart_is_dropped():
     G = build_from_json(ext, directed=False)
     assert not G.has_edge("app_controller", "lib_app"), "py -> dart import must be dropped"
     assert G.has_edge("lib_main", "lib_app"), "dart -> dart import must survive"
+
+
+@pytest.mark.parametrize("name, text, linked", [
+    ("main.c", '#include "uart.v"\n', True),
+    ("main.c", '#include "uart.h"\n', False),
+    ("main.ts", "import uart from './uart.v?raw';\n", True),
+    ("main.py", "import uart\n", False),
+    ("main.rs", "use uart::Uart;\n", False),
+])
+def test_import_binds_to_verilog_file_only_by_its_path(tmp_path, name, text, linked):
+    """C and JS/TS import a Verilog file by its path and suffix. A Python or Rust
+    import names a module of that language, which is no Verilog file (#1749)."""
+    from graphify.extract import extract
+    verilog = tmp_path / "uart.v"
+    other = tmp_path / name
+    verilog.write_text("module uart;\nendmodule\n", encoding="utf-8")
+    other.write_text(text, encoding="utf-8")
+
+    G = build_from_json(extract([verilog, other], cache_root=tmp_path, root=tmp_path))
+
+    assert G.has_edge("main", "uart") is linked
+
+
+@pytest.mark.parametrize("include", ["defs.vh", "include/defs.vh"])
+def test_c_include_finds_verilog_header_in_another_folder(tmp_path, include):
+    """An include path leads the compiler to it, as to any other header."""
+    from graphify.extract import extract
+    header, main = tmp_path / "rtl/include/defs.vh", tmp_path / "sim/main.c"
+    for path, text in (header, "`define WIDTH 8\n"), (main, f'#include "{include}"\n'):
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+
+    G = build_from_json(extract([header, main], cache_root=tmp_path, root=tmp_path))
+
+    files = {data.get("source_file"): node for node, data in G.nodes(data=True)}
+    assert G.has_edge(files["sim/main.c"], files["rtl/include/defs.vh"])
+
+
+def test_reference_with_malformed_metadata_is_kept():
+    """The look at the path of an include must not stop at what a model wrote (#1447)."""
+    G = build_from_json({
+        "nodes": [{"id": name, "label": name, "file_type": "document", "source_file": f"{name}.md"} for name in ("a", "b")],
+        "edges": [{"source": "a", "target": "b", "relation": "references", "confidence": "EXTRACTED",
+                   "source_file": "a.md", "metadata": "link in section 2"}],
+    })
+    assert G.has_edge("a", "b")
 
 
 def test_cross_family_reference_to_unknown_ext_is_kept():
