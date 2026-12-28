@@ -32,7 +32,9 @@ EXIT_NOT_FOUND = 4
 
 # Relations that represent one symbol calling another. `method` is a
 # class->member containment relation, not a call, so it is excluded here.
-CALL_RELATIONS = frozenset({"calls", "indirect_call"})
+# `instantiates` is how a hardware module is used: another module places it. DreamMaker's
+# `new /obj/item` is one too.
+CALL_RELATIONS = frozenset({"calls", "indirect_call", "instantiates"})
 # Bound for the member expansion in cmd_tests: outer type -> nested type ->
 # its methods is 2 edges; 8 leaves generous headroom without walking a
 # pathological graph forever.
@@ -61,12 +63,15 @@ _C_CPP_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx"
 _PY_GLOBS = ("*.py", "*.pyi")
 _KT_GLOBS = ("*.kt", "*.kts")
 _EX_GLOBS = ("*.ex", "*.exs")
+_SV_SUFFIXES = (".v", ".vh", ".sv", ".svh")
+_SV_GLOBS = tuple("*" + suffix for suffix in _SV_SUFFIXES)
 _EXT_TO_GLOB: dict[str, tuple[str, ...]] = {
     **{g[1:]: _JS_TS_GLOBS for g in _JS_TS_GLOBS},
     **{g[1:]: _C_CPP_GLOBS for g in _C_CPP_GLOBS},
     **{g[1:]: _PY_GLOBS for g in _PY_GLOBS},
     **{g[1:]: _KT_GLOBS for g in _KT_GLOBS},
     **{g[1:]: _EX_GLOBS for g in _EX_GLOBS},
+    **{g[1:]: _SV_GLOBS for g in _SV_GLOBS},
     ".go": ("*.go",),
     ".java": ("*.java",),
     ".rb": ("*.rb",),
@@ -124,10 +129,8 @@ class TerseGraph:
         raw = e.get("_tgt")
         return str(e.get("target") if raw in (None, "") else raw)
 
-    def source_line(self, source_file: str, line: int | None) -> str:
-        """The stripped text of ``source_file`` at 1-indexed ``line``, or ``""``."""
-        if not source_file or not line:
-            return ""
+    def source_lines(self, source_file: str) -> list[str]:
+        """The lines of ``source_file``, or ``[]`` if it cannot be read."""
         lines = self._line_cache.get(source_file)
         if lines is None:
             from graphify.sections import _resolve_inside
@@ -142,6 +145,13 @@ class TerseGraph:
                 except (OSError, ValueError):
                     lines = []
             self._line_cache[source_file] = lines
+        return lines
+
+    def source_line(self, source_file: str, line: int | None) -> str:
+        """The stripped text of ``source_file`` at 1-indexed ``line``, or ``""``."""
+        if not source_file or not line:
+            return ""
+        lines = self.source_lines(source_file)
         if 1 <= line <= len(lines):
             return lines[line - 1].strip()
         return ""
@@ -381,11 +391,17 @@ def _edge_sites(edge: dict) -> list[tuple[str, int | None]]:
 def _run_rg(
     symbol: str, root: Path, glob: "str | tuple[str, ...] | None"
 ) -> "list[tuple[str, int, str]] | None":
-    """Run ``rg`` for ``symbol(`` under ``root``. Returns (file, line, text) hits
-    relative to ``root``, or ``None`` when ``rg`` is unavailable/unusable."""
+    """Run ``rg`` for ``symbol(`` under ``root``, in Verilog files also for an instance
+    of ``symbol``. Returns (file, line, text) hits relative to ``root``, or ``None``
+    when ``rg`` is unavailable/unusable."""
     if shutil.which("rg") is None:
         return None
     pattern = r"\b" + re.escape(symbol) + r"\s*\("
+    if glob and "*.sv" in glob:
+        # or an instance: `fifo u_tx (...)`, `fifo #(.W(8)) u_tx (...)`, `fifo u_tx [3:0] (...)`,
+        # and the names may have a line for themselves
+        name = re.escape(symbol)
+        pattern = rf"^\s*{name}(\s+\w+)?\s*$|\b{name}(\s*[(#]|\s+\w+\s*(\[.*\]\s*)?\()"
     cmd = ["rg", "--no-heading", "-n", "--null", "--no-messages"]
     for g in (glob,) if isinstance(glob, str) else (glob or ()):
         cmd += ["-g", g]
@@ -514,6 +530,14 @@ def _caller_rows(
     return rows
 
 
+def _exported_name(graph: TerseGraph, source_file: str, name: str) -> str:
+    """What C calls the Verilog function or task by, or ``""`` if its file does not export it."""
+    found = re.search(
+        rf'^[^/\n]*\bexport\s+"DPI(-C)?"\s+((\w+)\s*=\s*)?(function|task)\s+{re.escape(name)}\s*;',
+        "\n".join(graph.source_lines(source_file)), re.MULTILINE)
+    return (found[3] or name) if found else ""
+
+
 def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     node = _resolve_one(graph, name, out, err)
     if isinstance(node, int):
@@ -546,7 +570,12 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     target_sf = str(node.get("source_file") or "")
     ext = PurePosixPath(target_sf.replace("\\", "/")).suffix
     glob = _EXT_TO_GLOB.get(ext)
+    if any(f.endswith(_SV_SUFFIXES) for f, _ln in graph_sites):
+        glob = _SV_GLOBS  # also for a module whose own definition the grammar could not read
     hits = _run_rg(sym_simple, graph.root, glob)
+    if hits is not None and glob == _SV_GLOBS and (c_name := _exported_name(graph, target_sf, sym_simple)):
+        in_c = _run_rg(c_name, graph.root, _C_CPP_GLOBS)
+        hits = None if in_c is None else hits + in_c
     if hits is None:
         print(
             "note: rg cross-check skipped (ripgrep not installed); "
@@ -566,6 +595,13 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
         # Skip the definition keyword line even if the node had no recorded line.
         if re.match(r"\s*(def|func|function|fn|public|private|static).*\b"
                     + re.escape(sym_simple) + r"\s*\(", text):
+            continue
+        if f.endswith(_SV_SUFFIXES) and (
+            re.search(r"\b(module|interface|program|class|virtual|extends|typedef)\s+(\w+::)?"
+                      rf'{re.escape(sym_simple)}\b|\b(function|task)\b[^(;"]*\b{re.escape(sym_simple)}\b', text)
+            # `bus_if bus` as the last port of a header looks like `fifo u_tx`
+            or "(" not in text and graph.source_line(f, ln + 1).startswith(")")
+        ):
             continue
         misses.append((f, ln, text))
     if not misses:

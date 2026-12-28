@@ -616,10 +616,16 @@ def test_run_rg_parses_newline_in_filename(tmp_path, monkeypatch):
          "index.js", "export const title = helper('hi');"),
         ("index.mjs", "export function helper(s) { return s; }",
          "cli.cjs", "module.exports = helper('x');"),
+        ("mixin.js", "export function helper(Base) { return Base; }",
+         "app.jsx", "class App extends helper(Component) {}"),
         ("util.h", "static inline int helper(int n) { return n; }",
          "main.c", "int seed = helper(4);"),
         ("Util.kt", "fun helper(n: Int): Int = n",
          "build.gradle.kts", "val seed = helper(4)"),
+        ("helper.v", "module helper (input clk);",
+         "top.svh", "  helper u_helper (.clk(clk));"),
+        ("helper.sv", '  export "DPI-C" function helper;  function int helper(int n);',
+         "main.cc", "int seed = helper(4);"),
     ],
 )
 def test_callers_rg_scans_the_whole_language_family(
@@ -662,6 +668,123 @@ def test_ext_to_glob_families_are_symmetric():
         assert f"*{ext}" in globs
         for g in globs:
             assert terse._EXT_TO_GLOB[g[1:]] == globs
+
+
+# --- a hardware module is used by instantiating it ----------------------------
+_TOP_SV = "module top (input clk);\n  mid u_mid (.clk(clk));\nendmodule\n"
+
+
+def _hierarchy(tmp_path, more: dict[str, str] | None = None) -> str:
+    """Graph of `top.sv`, with a `mid`, and `mid.sv`, with a `leaf`; returns the graph.json path."""
+    sources = {
+        "leaf.v": "module leaf #(parameter W = 1) (input clk);\nendmodule\n",
+        "mid.sv": "module mid (input clk);\n  leaf #(.W(8)) u_leaf (.clk(clk));\nendmodule\n",
+        "top.sv": _TOP_SV,
+        **(more or {}),
+    }
+    paths = []
+    for name, text in sources.items():
+        paths.append(tmp_path / name)
+        paths[-1].write_text(text, encoding="utf-8")
+    built = build_from_json(
+        extract(paths, cache_root=tmp_path, root=tmp_path, parallel=False), directed=True)
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir(exist_ok=True)
+    (out_dir / "graph.json").write_text(
+        json.dumps(json_graph.node_link_data(built, edges="links")), encoding="utf-8")
+    return str(out_dir / "graph.json")
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (("callers", "leaf"), ["mid.sv:2  mid", "rg agrees"]),
+        (("callers", "leaf", "--depth", "2"), ["mid.sv:2  mid", "  top.sv:2  top", "rg agrees"]),
+        (("callees", "top"), ["top.sv:2  mid"]),
+        (("chain", "top", "leaf"), ["top.sv:2  top -> mid  mid u_mid (.clk(clk));",
+                                    "mid.sv:2  mid -> leaf  leaf #(.W(8)) u_leaf (.clk(clk));"]),
+        (("tests", "mid"), ["test_mid.sv:2  test_mid"]),
+    ],
+)
+def test_instantiation_counts_as_a_call(tmp_path, monkeypatch, argv, expected):
+    if shutil.which("rg") is None:
+        monkeypatch.setattr(terse, "_run_rg", lambda *a, **k: [])
+    bench = {"test_mid.sv": "module test_mid;\n  mid u_mid (.clk(1'b0));\nendmodule\n"} if "tests" in argv else {}
+    code, out, err = run(*argv, graph=_hierarchy(tmp_path, bench))
+    assert (code, out.splitlines()) == (terse.EXIT_OK, expected)
+
+
+@pytest.mark.parametrize(
+    ("line", "missed"),
+    [
+        ("  leaf u_other (.clk(clk));", True),
+        ("  leaf #(.W(2)) u_other (.clk(clk));", True),
+        ("  leaf u_other [3:0] (.clk(clk));", True),
+        ("  leaf\n  #(.W(2))\n  u_other (.clk(clk));", True),
+        ('  initial $display("no task has %s", leaf(2));', True),
+        ("  leaf u_other\n  (.clk(clk));", True),
+        ("  // leaf cells are small", False),
+        ("  leaf_ctrl u_other (.clk(clk));", False),
+        ("  leafs (clk);", False),
+        ("  interface leaf #(int W = 1);", False),
+        ("  virtual leaf #(8) vif;", False),
+        ("  class other extends leaf #(8);", False),
+        ("  typedef pkg::leaf #(8) leaf_t;", False),
+        ("  function leaf get(int i);", False),
+        ("  task automatic leaf(input int x);", False),
+        ("  leaf bus\n);", False),  # the last port of a header
+    ],
+)
+def test_callers_rg_recognizes_an_instance(tmp_path, line, missed):
+    """The instance is written after the graph was built, so the graph lacks it."""
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    graph = _hierarchy(tmp_path)
+    (tmp_path / "top.sv").write_text(_TOP_SV.replace("endmodule", line + "\nendmodule"), encoding="utf-8")
+    code, out, err = run("callers", "leaf", graph=graph)
+    assert ("  top.sv:3" in out) is missed
+    assert ("rg agrees" in out) is not missed
+
+
+def test_callers_rg_searches_for_a_module_without_a_file(tmp_path):
+    """The graph has an instance of `fifo`, but not its definition."""
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    graph = _hierarchy(tmp_path, {"chan.svh": "module chan (input clk);\n  fifo u_rx (.d(clk));\nendmodule\n"})
+    (tmp_path / "fifo.sv").write_text("module fifo #(parameter N = 1) (input d);\nendmodule\n"
+                                      "module late;\n  fifo #(.N(2)) u_tx (.d(1'b0));\nendmodule\n", encoding="utf-8")
+    code, out, err = run("callers", "fifo", graph=graph)
+    assert out.splitlines() == [
+        "chan.svh:2  chan",
+        "rg found 1 call line(s) the graph has no edge for (graph-miss):",
+        "  fifo.sv:4  fifo #(.N(2)) u_tx (.d(1'b0));",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "missed"), [("sv_log", True), ("get", False), ("top", False)])
+def test_callers_rg_searches_c_for_what_verilog_exports(tmp_path, name, missed):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    graph = _hierarchy(tmp_path, {"top.sv": (
+        'module top;\n  export "DPI-C" c_log = task sv_log;\n  // export "DPI-C" function get;\n'
+        "  task sv_log(); endtask\n  function int get(); endfunction\nendmodule\n")})
+    (tmp_path / "step.c").write_text("void step(void) { c_log(); get(); top(); }\n", encoding="utf-8")
+    code, out, err = run("callers", name, graph=graph)
+    assert ("step.c:1" in out, "rg agrees" in out) == (missed, not missed)
+
+
+def test_callers_says_that_the_search_in_c_failed(tmp_path, monkeypatch):
+    monkeypatch.setattr(terse, "_run_rg", lambda *args: None if args[2] == terse._C_CPP_GLOBS else [])
+    graph = _hierarchy(tmp_path, {"top.sv": 'module top;\n  export "DPI-C" task log;\n  task log(); endtask\nendmodule\n'})
+    code, out, err = run("callers", "log", graph=graph)
+    assert "rg cross-check skipped" in out
+
+
+def test_callers_of_a_dreammaker_type(tmp_path):
+    graph = _hierarchy(tmp_path, {"a.dm": "/obj/item\n\tname = \"item\"\n\n/proc/make()\n\treturn new /obj/item()\n"})
+    code, out, err = run("callers", "/obj/item", graph=graph)
+    assert out.splitlines()[0] == "a.dm:5  make()"
 
 
 # --- importers matches a file target by source_file, not by symbol labels ----
