@@ -15,6 +15,14 @@ DEFAULT_AFFECTED_RELATIONS = (
     "calls",
     "indirect_call",
     "references",
+    # `reads_from` / `writes_to` — the only edges between a SQL table and the
+    # views, functions and procedures that use it — and `triggers` / `executes`,
+    # from a trigger to its table and to the function that it runs. Without them
+    # `affected "<table>"` found at most the tables with a foreign key to it.
+    "reads_from",
+    "writes_to",
+    "triggers",
+    "executes",
     "imports",
     "imports_from",
     # `import('…')` — emitted by the Svelte/Astro/Vue rescue passes and (since

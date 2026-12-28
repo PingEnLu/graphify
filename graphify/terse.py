@@ -33,6 +33,9 @@ EXIT_NOT_FOUND = 4
 # Relations that represent one symbol calling another. `method` is a
 # class->member containment relation, not a call, so it is excluded here.
 CALL_RELATIONS = frozenset({"calls", "indirect_call"})
+# A SQL table is not called: these are to it what callers are to a function. So is
+# a trigger to the function that it runs.
+_ACCESS_RELATIONS = {"reads_from": "reads", "writes_to": "writes", "triggers": "fires on it", "executes": "executes"}
 # Bound for the member expansion in cmd_tests: outer type -> nested type ->
 # its methods is 2 edges; 8 leaves generous headroom without walking a
 # pathological graph forever.
@@ -477,7 +480,8 @@ def _caller_rows(
     rows: list[tuple[str, int | None, str, str]] = []
     seen: set[tuple[str, int | None, str, str]] = set()
     for e in graph.links:
-        if e.get("relation") not in CALL_RELATIONS:
+        access = _ACCESS_RELATIONS.get(str(e.get("relation")))
+        if e.get("relation") not in CALL_RELATIONS and not access:
             continue
         if graph.edge_tgt(e) == target_id:
             caller_id = graph.edge_src(e)
@@ -504,7 +508,7 @@ def _caller_rows(
         else:
             continue
         caller = graph.nodes.get(caller_id, {})
-        caller_label = str(caller.get("label") or caller_id)
+        caller_label = str(caller.get("label") or caller_id) + (f"  ({access})" if access else "")
         for f, ln in sites:
             key = (f, ln, caller_label, caller_id)
             if key not in seen:
@@ -545,6 +549,12 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     sym_simple = _simple(sym)
     target_sf = str(node.get("source_file") or "")
     ext = PurePosixPath(target_sf.replace("\\", "/")).suffix
+    if (ext == ".sql" or target_sf.startswith("postgresql:")) and not str(node.get("label") or "").endswith("()"):
+        # `orders(` is not how SQL uses a table, so a search for it proves nothing.
+        used = sym_simple.strip('"')
+        print(f"note: rg cross-check skipped ({used} is not a routine); search for {used} "
+              "to find what the graph does not know", file=out)
+        return EXIT_OK
     glob = _EXT_TO_GLOB.get(ext)
     hits = _run_rg(sym_simple, graph.root, glob)
     if hits is None:
