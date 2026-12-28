@@ -1,5 +1,6 @@
 # MCP stdio server - exposes graph query tools to Claude and other agents
 from __future__ import annotations
+import functools
 import json
 import math
 import os
@@ -16,7 +17,7 @@ import networkx as nx
 from networkx.readwrite import json_graph
 from graphify.paths import consumed, read_graph_json
 from graphify.security import sanitize_label, check_graph_file_size_cap, _CONTROL_CHAR_RE
-from graphify.build import _CONFIDENCE_RANK, edge_datas, edge_evidence, has_parallel_links
+from graphify.build import _CONFIDENCE_RANK, edge_datas, edge_evidence, has_parallel_links, member_label
 from graphify.paths import default_graph_json as _default_graph_json, _is_test_path
 
 try:
@@ -1647,7 +1648,7 @@ def _dfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], lis
     return {ids[i] for i in visited}, [(ids[u], ids[v]) for u, v in edges_seen]
 
 
-def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_budget: int = 2000, *, seeds: list[str] | None = None, scores: dict[str, float] | None = None) -> str:
+def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_budget: int = 2000, *, seeds: list[str] | None = None, scores: dict[str, float] | None = None, whole: nx.Graph | None = None) -> str:
     """Render subgraph as text, cutting at token_budget (approx 3 chars/token).
 
     seeds: exact-match nodes rendered first before the degree-sorted expansion,
@@ -1655,7 +1656,11 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
 
     scores: `query`'s node scores. When given, the answer is file-first: seeds
     and then the other nodes are grouped by file, best-scoring file first.
+
+    whole: the graph before a context filter took the membership edges out of G,
+    for the class that the name of a method starts with.
     """
+    name = functools.cache(functools.partial(member_label, G if whole is None else whole))
     char_budget = token_budget * 3
     degrees, _hub = _degree_data(G)
     # Work-memory overlay (derived sidecar) stashed on the graph at load time.
@@ -1779,7 +1784,7 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 attrs_summary = attrs_summary[:197] + "..."
             attrs_suffix = f" attrs={{{sanitize_label(attrs_summary)}}}"
         line = (
-            f"NODE {sanitize_label(d.get('label', nid))} "
+            f"NODE {sanitize_label(name(nid))} "
             f"[src={sanitize_label(str(d.get('source_file', '')))} "
             f"loc={sanitize_label(str(d.get('source_location', '')))} "
             f"community={sanitize_label(str(d.get('community_name') or d.get('community', '')))}"
@@ -1827,10 +1832,10 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                         if _loc else ""
                     )
                     line = (
-                        f"EDGE {sanitize_label(G.nodes[src].get('label', src))} "
+                        f"EDGE {sanitize_label(name(src))} "
                         f"--{sanitize_label(str(d.get('relation', '')))} "
                         f"[{sanitize_label(str(d.get('confidence', '')))}{context_suffix}]--> "
-                        f"{sanitize_label(G.nodes[tgt].get('label', tgt))}{at_suffix}"
+                        f"{sanitize_label(name(tgt))}{at_suffix}"
                     )
                     out.append(line)
         return out
@@ -2176,7 +2181,8 @@ def _render_query(
     # Pass the seeds so the queried symbol renders first and survives truncation
     # (#BUG2): a branch merge had silently dropped this argument, leaving the
     # seed-first ordering as dead code.
-    return header + _subgraph_to_text(traversal_graph, nodes, edges, token_budget, seeds=start_nodes, scores=scores)
+    return header + _subgraph_to_text(traversal_graph, nodes, edges, token_budget, seeds=start_nodes, scores=scores,
+                                      whole=G)
 
 
 def _resolve_path_scoped_symbol(G: nx.Graph, path_part: str, symbol_part: str) -> list[str]:
@@ -2278,8 +2284,9 @@ def _resolve_python_qualified(G: nx.Graph, label: str) -> list[str]:
 # `defines` for fields and C++ in-class declarations, `contains` for nested types.
 _TYPE_MEMBER_RELATIONS = frozenset({"method", "defines", "contains"})
 
-# `Type.Member`, `Outer.Inner.Member` or `Type.Member()` (#4884).
-_QUALIFIED_MEMBER_RE = re.compile(r"^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.([A-Za-z_]\w*)(?:\(\))?$")
+# `Type.Member`, `Outer.Inner.Member` or `Type.Member()` (#4884). In JavaScript
+# a name may have a `$`, and that of a private member begins with `#`.
+_QUALIFIED_MEMBER_RE = re.compile(r"^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.(#?[A-Za-z_$][\w$]*)(?:\(\))?$")
 
 
 def _symbol_name(d: dict) -> str:
@@ -3263,10 +3270,8 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
         confs = sorted({_confidence_tag(e) for d in datas for e in edge_evidence(d) if e.get("confidence")})
         conf_str = f" [{'/'.join(confs)}]" if confs else ""
         if i == 0:
-            raw_u = G.nodes[u].get("label")
-            segments.append(str(u) if raw_u is None or raw_u == "" else str(raw_u))
-        raw_v = G.nodes[v].get("label")
-        v_label = str(v) if raw_v is None or raw_v == "" else str(raw_v)
+            segments.append(member_label(G, u))
+        v_label = member_label(G, v)
         if forward:
             segments.append(f"--{rel}{conf_str}--> {v_label}")
         else:
@@ -3346,7 +3351,7 @@ def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
             if rel_filter and rel_filter not in rel.lower():
                 continue
             lines.append(
-                f"  --> {sanitize_label(G.nodes[nb].get('label', nb))} "
+                f"  --> {sanitize_label(member_label(G, nb))} "
                 f"[{sanitize_label(str(rel))}] [{sanitize_label(_confidence_tag(d))}]{_edge_at(d)}"
             )
     for nb in G.predecessors(nid):
@@ -3355,7 +3360,7 @@ def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
             if rel_filter and rel_filter not in rel.lower():
                 continue
             lines.append(
-                f"  <-- {sanitize_label(G.nodes[nb].get('label', nb))} "
+                f"  <-- {sanitize_label(member_label(G, nb))} "
                 f"[{sanitize_label(str(rel))}] [{sanitize_label(_confidence_tag(d))}]{_edge_at(d)}"
             )
     return lines
@@ -3788,7 +3793,7 @@ def _build_server(graph_path: str):
             attrs_line = [f"  Attributes: {_CONTROL_CHAR_RE.sub('', raw_attrs)}"]
         # Sanitise every LLM-derived field before concatenation (F-010).
         return "\n".join([
-            f"Node: {sanitize_label(d.get('label', nid))}",
+            f"Node: {sanitize_label(member_label(G, nid))}",
             f"  ID: {sanitize_label(nid)}",
             f"  Source: {sanitize_label(str(d.get('source_file', '')))} {sanitize_label(str(d.get('source_location', '')))}",
             # A C/C++/ObjC symbol declared in a header and defined in the sibling

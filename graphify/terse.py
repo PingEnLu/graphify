@@ -109,6 +109,13 @@ class TerseGraph:
             info = n.get("partial_extraction")
             if isinstance(info, dict) and n.get("source_file"):
                 self.partial_files[_norm_path(n["source_file"])] = info
+        # `.run()` -> `Widget.run()`: a method's label leaves its class out, and
+        # `callers` and the others accept only the full name where several match.
+        owners: dict[str, set[str]] = {}
+        for e in self.links:
+            if e.get("relation") == "method":
+                owners.setdefault(self.edge_tgt(e), set()).add(self.edge_src(e))
+        self._owner = {nid: found.pop() for nid, found in owners.items() if len(found) == 1}
         # Cache the source text of files we have already read for line lookups.
         self._line_cache: dict[str, list[str]] = {}
 
@@ -123,6 +130,12 @@ class TerseGraph:
     def edge_tgt(e: dict) -> str:
         raw = e.get("_tgt")
         return str(e.get("target") if raw in (None, "") else raw)
+
+    def name(self, nid: str) -> str:
+        """The label of a node, for a method with its class in front."""
+        label = str(self.nodes.get(nid, {}).get("label") or nid)
+        owner = self.nodes.get(self._owner.get(nid, ""), {}).get("label") if label.startswith(".") else None
+        return f"{owner}{label}" if owner else label
 
     def source_line(self, source_file: str, line: int | None) -> str:
         """The stripped text of ``source_file`` at 1-indexed ``line``, or ``""``."""
@@ -503,8 +516,7 @@ def _caller_rows(
                 )]
         else:
             continue
-        caller = graph.nodes.get(caller_id, {})
-        caller_label = str(caller.get("label") or caller_id)
+        caller_label = graph.name(caller_id)
         for f, ln in sites:
             key = (f, ln, caller_label, caller_id)
             if key not in seen:
@@ -613,15 +625,14 @@ def cmd_callees(graph: TerseGraph, name: str, out, err) -> int:
                 )]
         else:
             continue
-        callee = graph.nodes.get(callee_id, {})
-        callee_label = str(callee.get("label") or callee_id)
+        callee_label = graph.name(callee_id)
         for f, ln in sites:
             key = (f, ln, callee_label)
             if key not in seen:
                 seen.add(key)
                 rows.append(key)
     if not rows:
-        print(f"no callees recorded for {node.get('label')}", file=out)
+        print(f"no callees recorded for {graph.name(source_id)}", file=out)
         return EXIT_OK
     for f, ln, callee_label in sorted(rows, key=lambda r: (r[0], r[1] or 0, r[2])):
         loc = f"{f}:{ln}" if ln else f
@@ -701,8 +712,8 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
         cur = parent
     hops.reverse()
     for frm, to, e in hops:
-        src_label = graph.nodes.get(frm, {}).get("label", frm)
-        tgt_label = graph.nodes.get(to, {}).get("label", to)
+        src_label = graph.name(frm)
+        tgt_label = graph.name(to)
         f = str(e.get("source_file") or "")
         ln = _loc_to_int(e.get("source_location"))
         stamp = e.get("reverse_call")
@@ -846,7 +857,7 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
         if graph.edge_tgt(e) not in target_ids:
             continue
         caller = graph.nodes.get(graph.edge_src(e), {})
-        caller_label = str(caller.get("label") or graph.edge_src(e))
+        caller_label = graph.name(graph.edge_src(e))
         for f, ln in _edge_sites(e):
             caller_file = f or str(caller.get("source_file") or "")
             if not _is_test_path(caller_file):
@@ -856,7 +867,7 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
                 seen.add(key)
                 rows.append(key)
     if not rows:
-        print(f"no tests found exercising {node.get('label')}", file=out)
+        print(f"no tests found exercising {graph.name(str(node['id']))}", file=out)
         return EXIT_OK
     for f, ln, caller_label in sorted(rows, key=lambda r: (r[0], r[1] or 0, r[2])):
         loc = f"{f}:{ln}" if ln else f

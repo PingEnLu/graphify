@@ -282,7 +282,7 @@ def test_callers_lists_graph_sites(graph_path):
     code, out, err = run("callers", "gamma", graph=graph_path)
     assert code == terse.EXIT_OK
     assert "app.py:11  beta()" in out
-    assert "app.py:23  .run()" in out
+    assert "app.py:23  Widget.run()" in out
     assert "tests/test_app.py:6  test_beta()" in out
 
 

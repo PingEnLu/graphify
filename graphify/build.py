@@ -319,6 +319,23 @@ def edge_lines(d: dict) -> list[int]:
     return sorted(lines)
 
 
+def member_label(G, nid) -> str:
+    """A node's label, for a method with its class: `Widget.run()` instead of `.run()`.
+
+    `.run()` alone says nothing where every class has one, and it is no name that
+    another command accepts.
+    """
+    label = G.nodes[nid].get("label")
+    label = str(nid if label in (None, "") else label)
+    if not label.startswith("."):
+        return label
+    incident = (G.in_edges if isinstance(G, nx.DiGraph) else G.edges)(nid, data=True)
+    owners = {d.get("_src", v if u == nid else u) for u, v, d in incident
+              if d.get("relation") == "method" and d.get("_tgt", nid) == nid}
+    owner = G.nodes.get(owners.pop(), {}).get("label") if len(owners) == 1 else None
+    return f"{owner}{label}" if owner else label
+
+
 def _fold_also_seen(winner: dict, loser: dict) -> None:
     """Record ``loser``'s provenance on ``winner`` when the two collapse (#4881).
 
