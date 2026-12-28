@@ -5385,6 +5385,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".v": "verilog", ".vh": "verilog", ".sv": "verilog", ".svh": "verilog",
 }
 
 
@@ -10606,7 +10607,7 @@ def _resolve_kotlin_import_targets(
             e["target"] = next(iter(candidates))
 
 
-_C_FAMILY_HEADER_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx", ".cuh", ".inl"})
+_C_FAMILY_HEADER_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx", ".cuh", ".inl", ".vh", ".svh"})
 
 
 def _resolve_c_include_edges(
