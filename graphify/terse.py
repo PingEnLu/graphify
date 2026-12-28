@@ -286,6 +286,13 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
     return uniq
 
 
+def _definitions(nodes: list[dict]) -> list[dict]:
+    """*nodes* without the placeholders if a definition is among them."""
+    from graphify.paths import is_definition
+
+    return [n for n in nodes if n.get("source_file")] if any(map(is_definition, nodes)) else nodes
+
+
 def _node_sort_key(n: dict) -> tuple:
     return (
         str(n.get("source_file") or ""),
@@ -437,7 +444,7 @@ def _run_rg(
 # Commands
 # ---------------------------------------------------------------------------
 def cmd_def(graph: TerseGraph, name: str, out, err) -> int:
-    nodes = resolve(graph, name)
+    nodes = _definitions(resolve(graph, name))
     if not nodes:
         code = _not_found(err, name)
         if graph.partial_files:
@@ -462,7 +469,7 @@ def cmd_def(graph: TerseGraph, name: str, out, err) -> int:
 
 
 def _resolve_one(graph: TerseGraph, name: str, out, err) -> "dict | int":
-    nodes = resolve(graph, name)
+    nodes = _definitions(resolve(graph, name))
     if not nodes:
         return _not_found(err, name)
     if len(nodes) > 1:

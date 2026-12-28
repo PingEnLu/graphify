@@ -768,6 +768,13 @@ def restore_arc_direction(data: dict) -> dict:
     ])
 
 
+def is_definition(d: dict) -> bool:
+    """Whether a node is declared in the code of the scan. A name that could not be
+    bound to a definition (from a library, from another language, or ambiguous) has
+    a placeholder, a node without a source file. That is no second definition."""
+    return bool(d.get("source_file")) and d.get("file_type") == "code"
+
+
 def load_node_link_graph(path_or_data):
     """Load a graphify graph.json into a networkx graph, accepting both writers.
 

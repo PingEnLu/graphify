@@ -3250,7 +3250,7 @@ def dispatch_command(cmd: str) -> None:
         # returned an arbitrary route among equal-length paths that varied per
         # process. Build a sorted, materialized graph so neighbor order — and
         # thus the chosen path — is canonical for a given graph.json.
-        from graphify.serve import _weakest_shortest_path
+        from graphify.serve import _weakest_shortest_path, placeholder_note
         try:
             if undirected:
                 _und = _nx.Graph()
@@ -3295,6 +3295,8 @@ def dispatch_command(cmd: str) -> None:
                     f"'{target_label}'. Re-run with --undirected to search "
                     "ignoring edge direction."
                 )
+            if _note := placeholder_note(G, src_nid, tgt_nid):
+                print(_note)
             sys.exit(0)
         hops = len(path_nodes) - 1
         segments = []
@@ -3367,7 +3369,7 @@ def dispatch_command(cmd: str) -> None:
         if len(sys.argv) == 3 and sys.argv[2] in ("--help", "-h"):
             print(_explain_usage)
             return
-        from graphify.serve import _confidence_tag, _is_ambiguity_refusal, _resolve_single_node
+        from graphify.serve import _confidence_tag, _is_ambiguity_refusal, _resolve_single_node, placeholder_note
 
         label = sys.argv[2]
         graph_path = _default_graph_path()
@@ -3419,6 +3421,8 @@ def dispatch_command(cmd: str) -> None:
         except Exception:
             pass
         print(f"  Degree:    {G.degree(nid)}")
+        if _note := placeholder_note(G, nid):
+            print(_note)
         from graphify.build import edge_datas
         connections: list[tuple[str, str, dict]] = []  # (direction, neighbor_id, edge_data)
         # Classify by the edge's TRUE direction, not the loaded arc order:

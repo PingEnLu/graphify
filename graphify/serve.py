@@ -14,7 +14,7 @@ import threading
 from typing import NamedTuple
 import networkx as nx
 from networkx.readwrite import json_graph
-from graphify.paths import consumed, read_graph_json
+from graphify.paths import consumed, is_definition, read_graph_json
 from graphify.security import sanitize_label, check_graph_file_size_cap, _CONTROL_CHAR_RE
 from graphify.build import _CONFIDENCE_RANK, edge_datas, edge_evidence, has_parallel_links
 from graphify.paths import default_graph_json as _default_graph_json, _is_test_path
@@ -2557,6 +2557,13 @@ def _find_node_tiers(
     exact, ctors = _split_own_constructors(G, label, exact)
     prefix = ctors + prefix
 
+    # The only definition of a name wins over placeholders. Between two definitions a
+    # placeholder is offered too: a use that fits both of them is linked to it.
+    with_file = [nid for nid in exact if G.nodes[nid].get("source_file")]
+    if len(with_file) == 1 and is_definition(G.nodes[with_file[0]]):
+        prefix = [nid for nid in exact if nid != with_file[0]] + prefix
+        exact = with_file
+
     if source_exact:
         query_basename = _strip_diacritics(Path(label).name).lower()
         preferred = []
@@ -2675,6 +2682,22 @@ def _near_miss_message(G: nx.Graph, label: str, hits: list[str], *, limit: int =
         + f"\nRetry with the exact label, a path::symbol form (e.g. {example_form}), "
         "or the full node id."
     )
+
+
+def placeholder_note(G, *nids) -> str:
+    """A line about the placeholders that share a name with *nids*, or "". They have
+    the uses of the name that could not be bound to a definition."""
+    def name(d: dict) -> str:
+        return str(d.get("label") or "").removesuffix("()")
+
+    names = {name(G.nodes[nid]) for nid in nids if G.nodes[nid].get("source_file")}
+    others = sorted(str(nid) for nid, d in G.nodes(data=True) if not d.get("source_file") and name(d) in names)
+    if not others:
+        return ""
+    listed = ", ".join(map(sanitize_label, others[:3])) + (", ..." if len(others) > 3 else "")
+    have = "1 node without a source file has" if len(others) == 1 else f"{len(others)} nodes without a source file have"
+    return (f"Note: {have} the same name ({listed}): a library, another language, or uses that could not be "
+            "bound to a definition. What is linked there is not shown; ask for it by the id.")
 
 
 def _resolve_single_node(G: nx.Graph, label: str) -> tuple[str | None, str | None]:
@@ -3232,11 +3255,13 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
     except (nx.NetworkXNoPath, nx.NodeNotFound):
         src_label = G.nodes[src_nid].get("label", src_nid)
         tgt_label = G.nodes[tgt_nid].get("label", tgt_nid)
+        note = placeholder_note(G, src_nid, tgt_nid)
+        note = f"\n{note}" if note else ""
         if undirected:
-            return f"No path found between '{src_label}' and '{tgt_label}'."
+            return f"No path found between '{src_label}' and '{tgt_label}'.{note}"
         return (
             f"No directed path found between '{src_label}' and '{tgt_label}'. "
-            "Retry with undirected=true to search ignoring edge direction."
+            f"Retry with undirected=true to search ignoring edge direction.{note}"
         )
     hops = len(path_nodes) - 1
     if hops > max_hops:
@@ -3803,6 +3828,7 @@ def _build_server(graph_path: str):
             f"  Community: {sanitize_label(str(d.get('community_name') or d.get('community', '')))}",
             f"  Degree: {G.degree(nid)}",
             *attrs_line,
+            *([note] if (note := placeholder_note(G, nid)) else []),
         ])
 
     def _tool_get_section(arguments: dict) -> str:
