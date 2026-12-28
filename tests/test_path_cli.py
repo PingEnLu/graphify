@@ -401,7 +401,7 @@ def test_path_endpoint_selects_named_node(monkeypatch, tmp_path, capsys, target)
     gp = _twin_method_graph(tmp_path)
     out = _run(monkeypatch, gp, "run()", target, capsys)
     assert "Shortest path (2 hops):" in out
-    assert "run() --calls [EXTRACTED]--> BetaClient --method [EXTRACTED]--> .nonce()" in out
+    assert "run() --calls [EXTRACTED]--> BetaClient --method [EXTRACTED]--> BetaClient.nonce()" in out
 
 
 def test_shortest_path_tool_refuses_ambiguous_endpoint(tmp_path):
@@ -415,7 +415,7 @@ def test_shortest_path_tool_refuses_ambiguous_endpoint(tmp_path):
     assert out.startswith("Ambiguous: '.nonce()' matches 2 nodes in different files.")
     out = _shortest_path_text(G, {"source": "run()", "target": "src/b.ts::.nonce()"})
     assert "Shortest path (2 hops):" in out
-    assert "BetaClient --method [EXTRACTED]--> .nonce()" in out
+    assert "BetaClient --method [EXTRACTED]--> BetaClient.nonce()" in out
 
 
 def _write_nodes(tmp_path, nodes, links):
@@ -477,7 +477,7 @@ def test_path_same_file_endpoints_still_resolve(monkeypatch, tmp_path, capsys):
     its members, one file) stays a file lookup rather than an ambiguity."""
     gp = _same_file_twin_graph(tmp_path)
     out = _run(monkeypatch, gp, "run()", "src_x_betaclient_nonce", capsys)
-    assert "run() --calls [EXTRACTED]--> BetaClient --method [EXTRACTED]--> .nonce()" in out
+    assert "run() --calls [EXTRACTED]--> BetaClient --method [EXTRACTED]--> BetaClient.nonce()" in out
     out = _run(monkeypatch, gp, "src/x.ts", "src_x_betaclient_nonce", capsys)
     assert "Shortest path (3 hops):" in out
 

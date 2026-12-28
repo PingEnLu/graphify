@@ -3299,7 +3299,7 @@ def dispatch_command(cmd: str) -> None:
         hops = len(path_nodes) - 1
         segments = []
         hop_datas: list[list[dict]] = []
-        from graphify.build import edge_datas, edge_evidence
+        from graphify.build import edge_datas, edge_evidence, member_label
         from graphify.serve import _path_confidence_line
         for i in range(len(path_nodes) - 1):
             u, v = path_nodes[i], path_nodes[i + 1]
@@ -3333,11 +3333,11 @@ def dispatch_command(cmd: str) -> None:
             confs = sorted({_confidence_tag(e) for d in datas for e in edge_evidence(d) if e.get("confidence")})
             conf_str = f" [{'/'.join(confs)}]" if confs else ""
             if i == 0:
-                segments.append(G.nodes[u].get("label", u))
+                segments.append(member_label(G, u))
             if forward:
-                segments.append(f"--{rel}{conf_str}--> {G.nodes[v].get('label', v)}")
+                segments.append(f"--{rel}{conf_str}--> {member_label(G, v)}")
             else:
-                segments.append(f"<--{rel}{conf_str}-- {G.nodes[v].get('label', v)}")
+                segments.append(f"<--{rel}{conf_str}-- {member_label(G, v)}")
         print(f"Shortest path ({hops} hops):\n  " + " ".join(segments))
         _summary = _path_confidence_line(hop_datas)
         if _summary and _n_routes > 1:
@@ -3367,6 +3367,7 @@ def dispatch_command(cmd: str) -> None:
         if len(sys.argv) == 3 and sys.argv[2] in ("--help", "-h"):
             print(_explain_usage)
             return
+        from graphify.build import member_label
         from graphify.serve import _confidence_tag, _is_ambiguity_refusal, _resolve_single_node
 
         label = sys.argv[2]
@@ -3385,7 +3386,7 @@ def dispatch_command(cmd: str) -> None:
             print(refusal)
             sys.exit(EXIT_AMBIGUOUS if _is_ambiguity_refusal(refusal) else EXIT_NOT_FOUND)
         d = G.nodes[nid]
-        print(f"Node: {d.get('label', nid)}")
+        print(f"Node: {member_label(G, nid)}")
         print(f"  ID:        {nid}")
         print(
             f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip()
@@ -3451,7 +3452,7 @@ def dispatch_command(cmd: str) -> None:
                 loc = ",".join(f"L{n}" for n in lines) if len(lines) > 1 else (edata.get("source_location") or "")
                 sfile = edata.get("source_file") or ""
                 at = f" {sfile}:{loc}" if loc else ""
-                print(f"  {arrow} {G.nodes[nb].get('label', nb)} [{rel}] [{conf}]{at}")
+                print(f"  {arrow} {member_label(G, nb)} [{rel}] [{conf}]{at}")
             if len(connections) > len(shown):
                 remainder = connections[len(shown):]
                 print(f"  ... and {len(remainder)} more (--all lists all {len(connections)})")

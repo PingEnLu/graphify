@@ -8,7 +8,7 @@ import unicodedata
 
 import networkx as nx
 
-from graphify.build import edge_lines
+from graphify.build import edge_lines, member_label
 from graphify.paths import is_constructor
 
 
@@ -65,11 +65,6 @@ class AffectedHit:
     via_location: "str | None" = None
     # Every line of the traversed edge in via_file (source_location + also_seen).
     via_lines: "tuple[int, ...]" = ()
-
-
-def _node_label(graph: nx.Graph, node_id: str) -> str:
-    data = graph.nodes[node_id]
-    return str(data.get("label") or node_id)
 
 
 def _format_location(data: dict) -> str:
@@ -574,7 +569,7 @@ def format_affected(
 
     hits = affected_nodes(graph, seed, relations=relation_list, depth=depth)
     lines = [
-        f"Affected nodes for {_node_label(graph, seed)}",
+        f"Affected nodes for {member_label(graph, seed)}",
         f"Relations: {', '.join(relation_list)}",
         f"Depth: {depth}",
     ]
@@ -592,7 +587,7 @@ def format_affected(
         else:
             location = _format_location(data)  # honest fallback: the node's own def line
         lines.append(
-            f"- {_node_label(graph, hit.node_id)} [{hit.via_relation}] {location}"
+            f"- {member_label(graph, hit.node_id)} [{hit.via_relation}] {location}"
         )
     return "\n".join(lines)
 
