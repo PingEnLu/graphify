@@ -1,12 +1,15 @@
 """Deterministic, LLM-free community labels — `label_communities_by_hub`.
 
 Names each community after its highest-degree member so a report reads "log_action"
-instead of "Community 70", with no backend. Ties break by node id for run-to-run
-stability; a community with no members present in the graph falls back to "Community N".
+instead of "Community 70", with no backend. A name that is only imported comes last.
+Ties break by node id for run-to-run stability; a community with no members present in
+the graph falls back to "Community N".
 """
 import networkx as nx
 
+from graphify.build import build, build_from_json
 from graphify.cluster import label_communities_by_hub
+from graphify.extract import extract
 
 
 def _g(node_labels, edges):
@@ -64,6 +67,54 @@ def test_multiple_communities_each_get_their_own_hub():
     )
     labels = label_communities_by_hub(g, {0: ["h1", "a1", "a2"], 1: ["h2", "b1", "b2"]})
     assert labels[0] == "auth" and labels[1] == "billing"
+
+
+def test_an_imported_module_does_not_name_a_community(tmp_path):
+    """Everything here imports `json`, so that has the most links of all."""
+    names = ["load", "save", "check", "merge"]
+    for name in names:
+        (tmp_path / f"{name}.py").write_text(f"import json\n\ndef {name}_config(text):\n    return json.loads(text)\n",
+                                             encoding="utf-8")
+    g = build_from_json(extract([tmp_path / f"{name}.py" for name in names], cache_root=tmp_path, parallel=False))
+    assert max(g, key=g.degree) == "json" and not g.nodes["json"]["source_file"]
+    assert label_communities_by_hub(g, {0: list(g)})[0] == "check.py"
+    assert label_communities_by_hub(g, {0: ["json"]})[0] == "json"  # there is nothing else
+
+
+def test_a_package_of_the_manifest_does_not_name_a_community(tmp_path):
+    """Its node has a file, the package.json that lists it."""
+    (tmp_path / "package.json").write_text('{"dependencies": {"react": "^19.0.0"}}\n', encoding="utf-8")
+    names = ["Login", "Menu", "Table", "Chart"]
+    for name in names:
+        (tmp_path / f"{name}.tsx").write_text(
+            f'import React from "react";\nexport function {name}() {{ return React.createElement("p"); }}\n',
+            encoding="utf-8")
+    files = [tmp_path / "package.json", *(tmp_path / f"{name}.tsx" for name in names)]
+    g = build_from_json(extract(files, cache_root=tmp_path, parallel=False))
+    hub = max(g, key=g.degree)
+    assert (g.nodes[hub]["label"], g.nodes[hub]["source_file"]) == ("react", "package.json")
+    assert label_communities_by_hub(g, {0: list(g)})[0] == "Chart.tsx"
+
+
+def test_a_package_of_several_manifests_does_not_name_a_community(tmp_path):
+    """Then the path of one of the files is a part of the node's id."""
+    files = [tmp_path / app / "package.json" for app in ("shop", "blog", "docs")]
+    for file in files:
+        file.parent.mkdir()
+        file.write_text('{"dependencies": {"@tanstack/react-query": "^5.0.0"}}\n', encoding="utf-8")
+    g = build([extract(files, cache_root=tmp_path, parallel=False)])
+    hub = max(g, key=g.degree)
+    assert g.nodes[hub]["label"] == "@tanstack/react-query" and not hub.startswith("ref_")
+    assert label_communities_by_hub(g, {0: list(g)})[0] == "blog/package.json"
+
+
+def test_a_concept_of_the_project_names_a_community():
+    """The id of what a document explains begins with its path, here `ref/protocol.md`."""
+    g = nx.Graph()
+    for name in ("handshake", "timeout", "retry"):
+        g.add_node(f"ref_protocol_{name}", label=name, file_type="concept", source_file="ref/protocol.md")
+    g.add_edges_from([("ref_protocol_handshake", "ref_protocol_timeout"), ("ref_protocol_handshake", "ref_protocol_retry")])
+    assert label_communities_by_hub(g, {0: list(g)}) == {0: "handshake"}
 
 
 # ── community membership signatures (stale-label detection, cluster-only) ──────

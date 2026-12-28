@@ -491,11 +491,21 @@ _COHESION_SPLIT_THRESHOLD = 0.05 # re-split communities with cohesion below this
 _COHESION_SPLIT_MIN_SIZE = 50    # only cohesion-split if community has at least this many nodes
 
 
+def _is_outside_name(G: nx.Graph, nid: str) -> bool:
+    """Whether a node is a name that the project only imports: `json` and `stdint`
+    have no source file, and `react` has the `package.json` that lists it (its id is
+    `ref_react`, or `apps_shop_package_json_ref_react` if several files list it)."""
+    data = G.nodes[nid]
+    source = str(data.get("source_file") or "")
+    return not source or data.get("file_type") == "concept" and source.endswith(".json") and "_ref_" in f"_{nid}"
+
+
 def label_communities_by_hub(
     G: nx.Graph, communities: dict[int, list[str]]
 ) -> dict[int, str]:
     """Deterministic, LLM-free community labels: name each community after its
-    highest-degree member — the structural hub — so a report reads ``auth`` /
+    highest-degree member — the structural hub, passing over names that are only
+    imported if there is another member — so a report reads ``auth`` /
     ``log_action`` instead of ``Community 70``. Degree is measured on the full graph
     ``G``; ties break by node id for run-to-run stability. A community whose members
     are all absent from ``G`` falls back to ``Community {cid}``.
@@ -509,8 +519,9 @@ def label_communities_by_hub(
         if not present:
             labels[cid] = f"Community {cid}"
             continue
-        # highest degree wins; ties broken by node id (ascending) for determinism
-        hub = min(present, key=lambda n: (-G.degree(n), str(n)))
+        # highest degree wins; ties broken by node id (ascending) for determinism.
+        # A name from outside often has the most links and says nothing about the community.
+        hub = min(present, key=lambda n: (_is_outside_name(G, n), -G.degree(n), str(n)))
         name = str(G.nodes[hub].get("label") or hub).strip()
         if name.endswith("()"):
             name = name[:-2]
