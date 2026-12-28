@@ -34,6 +34,7 @@ from .ids import STYLESHEET_REFERENCE_PREFIX
 from .ids import make_id, normalize_id as _normalize_id
 from .paths import default_graph_json as _default_graph_json
 from .paths import is_absolute_any_platform as _is_abs
+from .paths import replaced_edges
 from .validate import VALID_CONFIDENCES, validate_extraction
 
 
@@ -1324,11 +1325,15 @@ def edge_data(G: nx.Graph, u: str, v: str) -> dict:
 
 
 def edge_datas(G: nx.Graph, u: str, v: str) -> list[dict]:
-    """Return every edge attribute dict for (u, v); always a list."""
+    """Return every edge attribute dict for (u, v); always a list.
+
+    The edges of other relations that the stored one replaced come after it.
+    """
     raw = G[u][v]
-    if isinstance(G, (nx.MultiGraph, nx.MultiDiGraph)):
-        return list(raw.values())
-    return [raw]
+    datas = list(raw.values()) if isinstance(G, (nx.MultiGraph, nx.MultiDiGraph)) else [raw]
+    return datas + [
+        {**{k: d[k] for k in ("_src", "_tgt") if k in d}, **other} for d in datas for other in replaced_edges(d)
+    ]
 
 
 def has_parallel_links(links: "list[dict]", directed: bool = True) -> bool:

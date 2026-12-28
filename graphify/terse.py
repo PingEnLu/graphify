@@ -25,6 +25,8 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
+from graphify.paths import replaced_edges
+
 # Reuse the same exit codes as query/path/explain so callers can script on them.
 EXIT_OK = 0
 EXIT_AMBIGUOUS = 3
@@ -100,6 +102,12 @@ class TerseGraph:
             if nid is not None:
                 self.nodes[str(nid)] = n
         self.links: list[dict] = list(raw.get("links") or raw.get("edges") or [])
+        # The build keeps one edge per pair, and notes on it those it replaced: a
+        # function that calls the one inside it, or reads the table it writes.
+        self.links += [
+            {"source": self.edge_src(e), "target": self.edge_tgt(e), **other}
+            for e in self.links for other in replaced_edges(e)
+        ]
         # Files the extractor flagged as partially extracted (a syntax-error
         # region cost them symbols). The record rides on the file node (see
         # extract()); keyed by normalized source_file so lookups can warn

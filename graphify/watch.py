@@ -1987,13 +1987,18 @@ class _StoredSourcePaths:
             item["source_file"] = rebased
         # A reverse_call stamp carries its own nested call-site paths
         # (#5944); rebase them with the edge, or terse output keeps the
-        # stale path after a source-root move.
+        # stale path after a source-root move. So do the sites of the edges
+        # that this one replaced.
         stamp = item.get("reverse_call")
         if isinstance(stamp, dict):
             self.rebase_preserved(stamp)
             for site in stamp.get("also_seen", []):
                 if isinstance(site, dict):
                     self.rebase_preserved(site)
+        others = item.get("other_relations")
+        for site in others if isinstance(others, list) else []:
+            if isinstance(site, dict):
+                self.rebase_preserved(site)
 
     def _rebased_uncached(self, source_file: str | None) -> str | None:
         """The source_file a preserved item is stored with, or None to leave it as is."""
@@ -2709,6 +2714,21 @@ def _reconcile_existing_graph(
             and edge.get("target") in all_ids
             and not _edge_evicted(edge)
         ]
+
+        # The sites in `other_relations` can be in another file than their edge.
+        # They go when an edge from that file would, and the build notes them again.
+        def _current_sites(edge: dict) -> dict:
+            others = edge.get("other_relations")
+            if not isinstance(others, list):
+                return edge
+            kept = [site for site in others
+                    if not (isinstance(site, dict) and _edge_evicted({**edge, **site}))]
+            if len(kept) == len(others):
+                return edge
+            rest = {k: v for k, v in edge.items() if k != "other_relations"}
+            return {**rest, "other_relations": kept} if kept else rest
+
+        preserved_edges = [_current_sites(edge) for edge in preserved_edges]
         # `reverse_import` stands for the target file's import back, which the
         # undirected build dropped in favour of this edge (#4839); `reverse_call`
         # is the same for a dropped mutual-call leg (#5944). That import or call

@@ -768,6 +768,21 @@ def restore_arc_direction(data: dict) -> dict:
     ])
 
 
+def replaced_edges(link: dict) -> list[dict]:
+    """The edges that *link* replaced, since the build keeps one per pair of nodes.
+
+    ``other_relations`` lists the sites one by one, the weakest first. Here they make
+    one edge for each relation, with the other sites under ``also_seen`` as usual.
+    A site has no direction of its own: it runs the same way as *link*.
+    """
+    others = link.get("other_relations")
+    sites: dict[str, list[dict]] = {}
+    for site in others if isinstance(others, list) else []:
+        if isinstance(site, dict) and isinstance(site.get("relation"), str):
+            sites.setdefault(site["relation"], []).append(site)
+    return [{**own, "also_seen": more} if more else own for *more, own in sites.values()]
+
+
 def load_node_link_graph(path_or_data):
     """Load a graphify graph.json into a networkx graph, accepting both writers.
 

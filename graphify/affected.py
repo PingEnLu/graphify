@@ -9,6 +9,7 @@ import unicodedata
 import networkx as nx
 
 from graphify.build import edge_lines
+from graphify.paths import replaced_edges
 
 
 DEFAULT_AFFECTED_RELATIONS = (
@@ -413,7 +414,7 @@ def affected_nodes(
                 else:
                     member_edges.append((parent, neighbor, data))
         for _s, member, data in member_edges:
-            if str(data.get("relation", "")) not in ("method", "contains"):
+            if not any(d.get("relation") in ("method", "contains") for d in (data, *replaced_edges(data))):
                 continue
             member = str(member)
             if member not in seen:
@@ -455,6 +456,11 @@ def affected_nodes(
                     incoming.append((neighbor, current, data))
         for source, _target, data in incoming:
             relation = str(data.get("relation", ""))
+            if relation not in relation_set:
+                # A function that calls the one written inside it has `contains`, and
+                # the call is noted on that edge.
+                data = next((d for d in replaced_edges(data) if d["relation"] in relation_set), data)
+                relation = str(data.get("relation", ""))
             if relation not in relation_set:
                 continue
             source = str(source)
