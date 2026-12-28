@@ -9,7 +9,7 @@ import unicodedata
 import networkx as nx
 
 from graphify.build import edge_lines, member_label
-from graphify.paths import is_constructor
+from graphify.paths import is_constructor, is_definition
 
 
 DEFAULT_AFFECTED_RELATIONS = (
@@ -224,8 +224,6 @@ def resolve_seed(graph: nx.Graph, query: str, root: Path | None = None) -> str |
         for node_id, data in graph.nodes(data=True)
         if _normalize_label(str(data.get("label", ""))) == query_lower
     ]
-    if len(exact_label_matches) == 1:
-        return exact_label_matches[0]
     # Callable labels are decorated ("name()"), so a bare "name" query falls
     # through exact matching and then ties with any "name*" sibling in the
     # contains pass. Match on the undecorated name before giving up.
@@ -235,6 +233,12 @@ def resolve_seed(graph: nx.Graph, query: str, root: Path | None = None) -> str |
         for node_id, data in graph.nodes(data=True)
         if _bare_name(str(data.get("label", ""))) == query_bare
     ]
+    # A placeholder, which has no source file, is no rival of a definition.
+    with_file = [n for n in bare_name_matches if graph.nodes[n].get("source_file")]
+    if any(is_definition(graph.nodes[n]) for n in with_file):
+        bare_name_matches = with_file
+    if len(exact_label_matches) == 1 and exact_label_matches[0] in bare_name_matches:
+        return exact_label_matches[0]
     if len(bare_name_matches) == 1:
         return bare_name_matches[0]
     # Compare paths in repo-relative form. Only this branch is path-shaped; the
@@ -573,6 +577,9 @@ def format_affected(
         f"Relations: {', '.join(relation_list)}",
         f"Depth: {depth}",
     ]
+    from graphify.serve import placeholder_note
+    if note := placeholder_note(graph, seed):
+        lines.append(note)
     if not hits:
         lines.append("No affected nodes found.")
         return "\n".join(lines)
