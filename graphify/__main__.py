@@ -965,7 +965,7 @@ def _run_cli() -> None:
         print("    --graph <path>          path to graph.json (default graphify-out/graph.json)")
         print("  terse file:line lookups (read graph.json only; far cheaper than query):")
         print("  def NAME                where NAME is defined (file:line + source line; lists all if ambiguous)")
-        print("  callers NAME            every call site into NAME, then an rg cross-check")
+        print("  callers NAME            every call site into NAME (of a SQL table: its readers, writers and triggers), then an rg cross-check")
         print("    --depth N               also show callers-of-callers, indented per hop (default 1)")
         print("  callees NAME            call sites out of NAME")
         print("  chain FROM TO           shortest call path FROM->TO, one hop per line")

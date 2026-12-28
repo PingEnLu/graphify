@@ -36,6 +36,9 @@ EXIT_NOT_FOUND = 4
 # `instantiates` is how a hardware module is used: another module places it. DreamMaker's
 # `new /obj/item` is one too.
 CALL_RELATIONS = frozenset({"calls", "indirect_call", "instantiates"})
+# A SQL table is not called: these are to it what callers are to a function. So is
+# a trigger to the function that it runs.
+_ACCESS_RELATIONS = {"reads_from": "reads", "writes_to": "writes", "triggers": "fires on it", "executes": "executes"}
 # Bound for the member expansion in cmd_tests: outer type -> nested type ->
 # its methods is 2 edges; 8 leaves generous headroom without walking a
 # pathological graph forever.
@@ -560,7 +563,8 @@ def _caller_rows(
     rows: list[tuple[str, int | None, str, str]] = []
     seen: set[tuple[str, int | None, str, str]] = set()
     for e in graph.links:
-        if e.get("relation") not in CALL_RELATIONS:
+        access = _ACCESS_RELATIONS.get(str(e.get("relation")))
+        if e.get("relation") not in CALL_RELATIONS and not access:
             continue
         if graph.edge_tgt(e) in target_ids:
             caller_id = graph.edge_src(e)
@@ -586,7 +590,7 @@ def _caller_rows(
                 )]
         else:
             continue
-        caller_label = graph.name(caller_id)
+        caller_label = graph.name(caller_id) + (f"  ({access})" if access else "")
         for f, ln in sites:
             key = (f, ln, caller_label, caller_id)
             if key not in seen:
@@ -644,6 +648,12 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     sym_simple = _simple(_symbol_of_label(_parse_name(name)[1]).replace("::", "."))
     target_sf = str(node.get("source_file") or "")
     ext = PurePosixPath(target_sf.replace("\\", "/")).suffix
+    if (ext == ".sql" or target_sf.startswith("postgresql:")) and not str(node.get("label") or "").endswith("()"):
+        # `orders(` is not how SQL uses a table, so a search for it proves nothing.
+        used = sym_simple.strip('"')
+        print(f"note: rg cross-check skipped ({used} is not a routine); search for {used} "
+              "to find what the graph does not know", file=out)
+        return EXIT_OK
     glob = _EXT_TO_GLOB.get(ext)
     if any(f.endswith(_SV_SUFFIXES) for f, _ln in graph_sites):
         glob = _SV_GLOBS  # also for a module whose own definition the grammar could not read
