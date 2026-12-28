@@ -14,9 +14,11 @@ Covers:
 11. Correct target IDs after .h/.c collision disambiguation.
 12. Cache consistency and incremental extraction after a header is added or removed.
 13. Objective-C parity for quoted #import / #include outside sibling directory.
+14. An incremental rebuild keeping an include whose basename exists twice.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -605,3 +607,35 @@ def test_angle_include_without_directory_is_not_path_resolved(tmp_path: Path) ->
     assert len(edges) == 1
     assert edges[0]["target"] == "config"
     assert edges[0]["metadata"] == {"raw_include": "config.h", "include_kind": "angle"}
+
+
+def _saved_imports(root: Path) -> set[tuple[str, str]]:
+    graph = json.loads((root / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    return {
+        (e["source"], e["target"])
+        for e in graph.get("links", graph.get("edges", []))
+        if e["relation"] == "imports"
+    }
+
+
+def test_incremental_rebuild_keeps_include_of_a_same_named_header(tmp_path: Path) -> None:
+    """The saved graph labels two `regs.h` by path, `uart/inc/regs.h` and
+    `spi/inc/regs.h`. An incremental run has to know both as headers still."""
+    from graphify.watch import _rebuild_code
+
+    root = _real(tmp_path)
+    for name in ("uart", "spi"):
+        (root / name / "inc").mkdir(parents=True)
+        (root / name / "src").mkdir()
+        (root / name / "inc" / "regs.h").write_text(f"int {name}_reg(void);\n", encoding="utf-8")
+        (root / name / "src" / "drv.c").write_text(
+            f'#include "regs.h"\nint {name}_read(void) {{ return {name}_reg(); }}\n', encoding="utf-8"
+        )
+    assert _rebuild_code(root, no_cluster=True, acquire_lock=False, force=True)
+    full = _saved_imports(root)
+    assert full == {("uart_src_drv", "uart_inc_regs"), ("spi_src_drv", "spi_inc_regs")}
+
+    changed = root / "uart" / "src" / "drv.c"
+    changed.write_text(changed.read_text(encoding="utf-8") + "// touched\n", encoding="utf-8")
+    assert _rebuild_code(root, changed_paths=[changed], no_cluster=True, acquire_lock=False)
+    assert _saved_imports(root) == full
