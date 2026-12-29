@@ -39,6 +39,7 @@ from .dfm_resolution import resolve_dfm_handlers
 from .pascal_resolution import resolve_pascal_inherited_calls
 from .pascal_singleton_resolution import resolve_pascal_singleton_calls
 from .systemverilog_resolution import SYSTEMVERILOG_SUFFIXES, resolve_systemverilog
+from .uvm_resolution import resolve_uvm
 from .cpp_resolution import CppTypeLookup
 from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_mentions
 
@@ -15961,11 +15962,16 @@ def extract(
     # incremental run those get a copy of the node list, and a stub that is
     # bound here has to disappear from the graph.
     if any(effective_suffix(p).lower() in SYSTEMVERILOG_SUFFIXES for p in paths):
+        import logging
         try:
-            resolve_systemverilog(per_file, all_nodes, all_edges, resolution_nodes, root)
+            design = resolve_systemverilog(per_file, all_nodes, all_edges, resolution_nodes, root)
         except Exception as exc:
-            import logging
             logging.getLogger(__name__).warning("SystemVerilog resolution failed, skipping: %s", exc)
+        else:
+            try:
+                resolve_uvm(design, per_file, all_nodes, all_edges)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("UVM resolution failed, skipping: %s", exc)
         for node in all_nodes:
             node.pop("_sv", None)
 

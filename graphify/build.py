@@ -266,9 +266,10 @@ _CONFIDENCE_RANK: dict[str, int] = {"EXTRACTED": 3, "INFERRED": 2, "AMBIGUOUS": 
 # A same-relation collision keeps one edge; the loser's copy of these fields is
 # folded into the winner's `also_seen` list instead of being discarded (#4881).
 # `instance` is the name an `instantiates` edge gives its target: a module may
-# hold ten of another, each with a name of its own.
+# hold ten of another, each with a name of its own. `argument_of` is the task that
+# a call hands the target to.
 _EVIDENCE_KEYS: tuple[str, ...] = (
-    "confidence", "confidence_score", "source_file", "source_location", "instance",
+    "confidence", "confidence_score", "source_file", "source_location", "instance", "argument_of",
 )
 
 
@@ -302,6 +303,7 @@ def _evidence_sort_key(ev: dict) -> tuple:
         str(ev.get("source_file", "")),
         str(ev.get("source_location", "")),
         str(ev.get("instance", "")),
+        str(ev.get("argument_of", "")),
     )
 
 
@@ -2587,6 +2589,10 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             # the call. (`indirect_call` already wins by sorting last.)
             if attrs.get("relation") == "imports" and existing_rel == "calls":
                 continue
+            # A UVM agent is often connected to the monitor in it. What creates a
+            # component says more, whichever direction and order they come in.
+            if attrs.get("relation") == "connects_to" and existing_rel == "instantiates":
+                continue
             if existing_rel == attrs.get("relation"):
                 existing_conf = existing_attrs.get("confidence")
                 incoming_conf = attrs.get("confidence")
@@ -2630,6 +2636,12 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             for _key in (*_EVIDENCE_KEYS, "also_seen"):
                 if _key not in attrs:
                     existing_attrs.pop(_key, None)
+            # So would what these say about the other relation: how a connection works, that a call
+            # starts a sequence or gets a register, and for one that is read or written, its type.
+            if existing_rel != attrs.get("relation") and (
+                    existing_attrs.get("context") in ("pull", "start", "argument")
+                    or attrs.get("relation") in ("reads_from", "writes_to")):
+                existing_attrs.pop("context", None)
         G.add_edge(src, tgt, **attrs)
     if dropped_schema_edges:
         print(
