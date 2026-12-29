@@ -217,6 +217,9 @@ def resolve_seed(graph: nx.Graph, query: str, root: Path | None = None) -> str |
     qualified = resolve_reference_forms(graph, query)
     if qualified is not None:
         return qualified
+    from graphify.serve import _are_instances, _find_node_tiers
+    if (tier := _find_node_tiers(graph, query)[1]) and _are_instances(graph, query, tier):
+        return None  # instances of several modules or classes are called that
     query_lower = _normalize_label(query)
     exact_label_matches = [
         str(node_id)
