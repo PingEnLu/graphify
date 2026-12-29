@@ -5113,7 +5113,7 @@ def test_verilog_header_collection_and_extraction(tmp_path, with_module):
     result = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=False)
     assert header.name in {node["label"] for node in result["nodes"]}
     if with_module:
-        assert (header.name, "helper") in _edge_labels(result, "defines")
+        assert (header.name, "helper") in _edge_labels(result, "contains")
     else:
         assert {node["label"] for node in result["nodes"]} == {header.name}
 
@@ -5158,7 +5158,7 @@ def test_systemverilog_does_not_emit_type_parameter_refs():
 def test_systemverilog_preserves_existing_module_extraction():
     r = extract_verilog(FIXTURES / "sample.sv")
     labels = set(_labels(r))
-    assert {"top", "leaf", "add()", "tick"}.issubset(labels)
+    assert {"top", "leaf", "add()", "tick()"}.issubset(labels)
     assert "imports_from" in _relations(r)
     assert "instantiates" in _relations(r)
 
@@ -5190,7 +5190,7 @@ def test_verilog_modules_by_their_headers(tmp_path, header):
     source = tmp_path / "m.sv"
     source.write_text(f"{header}\n  leaf u_leaf ();\nendmodule\n")
     result = extract_verilog(source)
-    assert _edge_labels(result, "defines") == {(source.name, "m")}
+    assert (source.name, "m") in _edge_labels(result, "contains")
     assert _edge_labels(result, "instantiates") == {("m", "leaf")}
 
 

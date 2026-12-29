@@ -265,7 +265,11 @@ _CONFIDENCE_RANK: dict[str, int] = {"EXTRACTED": 3, "INFERRED": 2, "AMBIGUOUS": 
 # The fields that say how sure the graph is of an edge and where that came from.
 # A same-relation collision keeps one edge; the loser's copy of these fields is
 # folded into the winner's `also_seen` list instead of being discarded (#4881).
-_EVIDENCE_KEYS: tuple[str, ...] = ("confidence", "confidence_score", "source_file", "source_location")
+# `instance` is the name an `instantiates` edge gives its target: a module may
+# hold ten of another, each with a name of its own.
+_EVIDENCE_KEYS: tuple[str, ...] = (
+    "confidence", "confidence_score", "source_file", "source_location", "instance",
+)
 
 
 def _evidence(attrs: dict) -> dict:
@@ -297,6 +301,7 @@ def _evidence_sort_key(ev: dict) -> tuple:
         score if score is not None else 0.0,
         str(ev.get("source_file", "")),
         str(ev.get("source_location", "")),
+        str(ev.get("instance", "")),
     )
 
 

@@ -619,6 +619,16 @@ its inferred edge while retaining the existing callee/receiver deduplication.
 This is static branch-wise syntax coverage, not proof that all branches execute together.
 AST cache schema 43 invalidates older template and conditional recovery records.
 
+SystemVerilog and Verilog (`.sv`, `.svh`, `.v`, `.vh`): modules, interfaces, programs,
+checkers, packages, classes, typedefs, constraints, covergroups, properties, sequences,
+functions and tasks are nodes whose `metadata` has `language` and `kind`. Each instance
+is an `instantiates` edge with its name in `instance`. Ports, parameters, signals and
+text macros have no node. Macros are not expanded, and both branches of an `ifdef` are
+in the graph.
+
+Graphs built before these rules keep the old nodes and edges of unchanged Verilog files:
+rebuild them with `graphify extract . --code-only --force`.
+
 ## Adding a new language extractor
 
 1. Add an `extract_<lang>(path: Path) -> dict` function following the existing pattern (tree-sitter parse → walk nodes → collect `nodes` and `edges` → call-graph second pass for INFERRED `calls` edges). New languages go in their own module under `graphify/extractors/` - see `graphify/extractors/MIGRATION.md`; `extract.py` re-exports them while the existing ones are ported out of it.

@@ -1,415 +1,747 @@
-"""Verilog extractor. Moved verbatim from graphify/extract.py."""
+"""Verilog / SystemVerilog extractor (tree-sitter-systemverilog).
+
+One walk over a file's syntax tree collects its declarations and what they
+refer to. References are bound at the end of the walk, because a module, class
+or typedef may be used above the line that declares it. A name that another file
+may declare becomes a sourceless stub: an import, an included file or a base
+class can bring in a name that goes before the one this file declares.
+"""
 from __future__ import annotations
 
 import re
-
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from tree_sitter import Node
+
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes, _read_text
+from graphify.extractors.engine import _first_parse_error_line, _get_parser, _has_multiline_error
+from graphify.ids import decl_salt
 
+# What a design is built from. These names are global: any file may instantiate
+# a module, whatever scope it was written in (IEEE 1800-2017, 3.13).
+_SV_UNITS = {
+    "module_declaration": "module",
+    "interface_declaration": "interface",
+    "program_declaration": "program",
+    "checker_declaration": "checker",
+    "udp_declaration": "primitive",
+    "package_declaration": "package",
+}
 
-def _sv_name(node, source: bytes) -> str | None:
-    name = node.child_by_field_name("name") if node is not None else None
-    return _read_text(name, source) if name is not None else None
+# The node that carries a unit's name, one level below its declaration.
+_SV_HEADERS = {
+    "module_ansi_header": "module",
+    "module_nonansi_header": "module",
+    "interface_ansi_header": "interface",
+    "interface_nonansi_header": "interface",
+    "program_ansi_header": "program",
+    "program_nonansi_header": "program",
+    "udp_ansi_declaration": "primitive",
+    "udp_nonansi_declaration": "primitive",
+}
 
-def _sv_module_name(node, source: bytes) -> str | None:
-    """Name of the module that ``node`` is the header of, or None. `module m (.*);` has it on
-    the declaration, and of `module m ({a, b});` the parser leaves loose words in an ERROR node."""
-    if node.type in ("module_ansi_header", "module_nonansi_header", "module_declaration"):
-        return _sv_name(node, source)
-    name = node.next_sibling if node.type == "module_keyword" and node.parent.type == "ERROR" else None
-    return _read_text(name, source) if name is not None and name.type == "simple_identifier" else None
+_SV_CALLABLES = {
+    "function_declaration": "function",
+    "function_prototype": "function",
+    "task_declaration": "task",
+    "task_prototype": "task",
+    "class_constructor_declaration": "constructor",
+    "class_constructor_prototype": "constructor",
+}
 
-def _sv_child(node, type_name: str) -> object | None:
-    if node is None:
-        return None
-    for child in node.children:
-        if child.type == type_name:
-            return child
-    return None
+# Named verification items, each a member of the scope it is written in.
+_SV_ITEMS = {
+    "covergroup_declaration": "covergroup",
+    "constraint_declaration": "constraint",
+    "constraint_prototype": "constraint",
+    "extern_constraint_declaration": "constraint",
+    "property_declaration": "property",
+    "sequence_declaration": "sequence",
+}
 
-_SV_BUILTIN_TYPES = frozenset({
-    "bit", "logic", "reg", "wire", "int", "integer", "shortint", "longint",
-    "byte", "time", "real", "shortreal", "void", "string", "type", "event",
-    "mailbox", "semaphore", "process", "chandle",
-})
-
-_SV_NON_TYPE_WORDS = frozenset({
-    "return", "if", "else", "for", "foreach", "while", "case", "begin", "end",
-    "function", "task", "class", "endclass", "endfunction", "endtask",
-})
-
-_SV_PARENS_INNER = r"(?:[^()]|\([^()]*\))*"
-
-_SV_PARENS = r"\(" + _SV_PARENS_INNER + r"\)"
-
-# The return type is optional: a `new` constructor never has one, and a plain
-# `function foo(...);` implicitly returns a 1-bit value. Without the `?` here,
-# every constructor method - the single most common one in a SystemVerilog
-# class - matched nothing at all: no node, no parameter-type references.
-_SV_FUNC_RE = re.compile(
-    r"\bfunction\s+(?:([A-Za-z_]\w*(?:\s*#\s*" + _SV_PARENS + r")?)\s+)?(\w+)\s*"
-    r"\((" + _SV_PARENS_INNER + r")\)\s*;",
-    re.MULTILINE,
+_SV_INSTANTIATIONS = (
+    "module_instantiation", "interface_instantiation", "program_instantiation",
+    "udp_instantiation", "checker_instantiation",
 )
 
-# A class method declared `task` instead of `function` has no return type to
-# capture, otherwise the same header shape.
-_SV_TASK_RE = re.compile(
-    r"\btask\s+(\w+)\s*"
-    r"\((" + _SV_PARENS_INNER + r")\)\s*;",
-    re.MULTILINE,
-)
+_SV_IDENTIFIERS = ("simple_identifier", "escaped_identifier")
 
-_SV_PARAM_RE = re.compile(
-    r"\s*(?:input|output|inout|ref|const\s+ref)?\s*"
-    r"([A-Za-z_]\w*(?:\s*#\s*" + _SV_PARENS + r")?)\s+\w+"
-)
+# Where a declaration keeps its ``data_type``, and where its names.
+_SV_TYPE_WRAPPERS = ("data_type_or_implicit", "data_type_or_void", "variable_port_header", "variable_port_type",
+                     "net_port_header", "net_port_type", "input_declaration", "output_declaration")
+_SV_NAME_LISTS = ("list_of_variable_decl_assignments", "list_of_net_decl_assignments",
+                  "list_of_tf_variable_identifiers")
 
-# `ASSERT(Ack_A, req |-> ##[1:5] ack): a macro takes any text, the grammar only
-# expressions. At the `##` it loses what follows in the module.
-_SV_MACRO_CALL = re.compile(rb'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|(`\w+\s*\()|(\()|(\))', re.S)
+# Classes the language itself provides (9.7, clause 15).
+_SV_BUILTIN_CLASSES = frozenset({"mailbox", "process", "semaphore", "std"})
 
-def _sv_without_delays(source: bytes) -> bytes:
-    """``source`` with blanks for the arguments of a macro that has a cycle delay in them."""
+
+# What tools accept but the grammar does not. The parser gives up on the rest of
+# the module or class around it, so it is rewritten first, on the same lines.
+_SV_QUIET = rb'//[^\n]*|/\*.*?(?:\*/|\Z)'
+_SV_STRING = rb'"(?:\\.|[^"\\\n])*"?'
+_SV_INCLUDE = rb'`include\s*(?:"[^"\n]*"|<[^>\n]*>)'
+# An `include in a list of ports, parameters or connections, and a list that ends
+# with a comma.
+_SV_LIST_INCLUDE = re.compile(
+    _SV_QUIET + rb"|" + _SV_STRING + rb"|([(,](?:\s|" + _SV_QUIET + rb")*+(?:\)|"
+    + _SV_INCLUDE + rb"(?:\s|" + _SV_QUIET + rb"|" + _SV_INCLUDE + rb")*+\)?))", re.S)
+# `ifdef DBG , output d `endif ): directives in front of a comma or the end of a list.
+_SV_CONDITION = rb"`(?:(?:ifn?def|elsif)\s+\w+|else|endif)\b"
+_SV_CONDITIONS = re.compile(_SV_CONDITION + rb"(?:\s|" + _SV_QUIET + rb"|" + _SV_CONDITION + rb")*+", re.S)
+# `extern function build();` does not say `void`.
+_SV_BARE_PROTOTYPE = re.compile(
+    rb'(\b(?:extern|import\s+"DPI(?:-C)?")[^;()]{1,200}?\bfunction\s+)(?!new\b)(?=[\w$]+\s*[(;])')
+# `r.addr == limit[cfg.a][cfg.b]` in a constraint: every dot in an index doubles
+# the ways to read it. `\bus[a.b] ` is a name (5.6.1).
+_SV_INDEX = re.compile(rb"\\\S+|\[[^\[\]();,\"`\n]*\]")
+# `STR(`CORE.`MEM): a path of macros.
+_SV_MACRO_PATH = re.compile(rb"(?<=[\w)])\.`(?=[A-Za-z_])")
+# `ICG_CELL u_gate (...);, `CELL(X2) u_and (...); and bind `CORE checker u_chk (...);:
+# as an escaped name (5.6.1) the macro keeps its backquote, and refer() leaves it out.
+_SV_MACRO_NAME = re.compile(
+    rb"\b(bind[ \t]+)(`\w+(?:\([^()\n]*\))?)|^([ \t]*)"
+    rb"(?!`(?:define|undef|ifn?def|elsif|else|endif|include|line|timescale|uvm_\w+)\b)(`\w+(?:\([^()\n]*\))?)"
+    rb"(?=[ \t]*\#\s*\(|[ \t]+(?!(?:property|if|for|foreach|case[xz]?|while|repeat|wait|assert|assume|cover)\b)"
+    rb"\w+[ \t]*(?:\[[^\]\n]*\][ \t]*)*\()", re.M)
+# `ASSERT(Ack_A, req |-> ##[1:3] ack): a macro takes any text, the grammar only
+# expressions. `req && ack` reads the same names, and coverage items have none.
+_SV_MACRO_CALL = re.compile(_SV_QUIET + rb"|" + _SV_STRING + rb"|(`\w+\s*\()|(\()|(\))", re.S)
+_SV_DELAY = rb"##\s*(?:\[[^\[\]]*\]|\w+|\([^()]*\))"
+_SV_SEQUENCE = re.compile(rb"\|[-=]>(?:\s*" + _SV_DELAY + rb")?|" + _SV_DELAY)
+_SV_COVERAGE = re.compile(rb"\b(?:coverpoint|bins)\b")
+
+
+def _hide_includes(place: re.Match) -> bytes:
+    """Comments instead of the `include lines, which visit_include reads, and no
+    comma in front of the closing parenthesis."""
+    if place[1] is None:
+        return place[0]
+    hidden = re.sub(_SV_QUIET + rb"|`(" + _SV_INCLUDE[1:] + rb")",
+                    lambda token: b"/*\x01" + token[1] + b"*/" if token[1] else token[0], place[0], flags=re.S)
+    return b" " + hidden[1:] if hidden[:1] == b"," and hidden[-1:] == b")" else hidden
+
+
+def _blank(text: bytes) -> bytes:
+    return re.sub(rb"[^\n\\]", b" ", text)
+
+
+def _hide_conditions(run: re.Match) -> bytes:
+    """Blanks for the directives where the grammar expects the next port."""
+    return _blank(run[0]) if run.string[run.end():run.end() + 1] in (b",", b")", b";") else run[0]
+
+
+def _plain_arguments(source: bytes) -> bytes:
+    """``source`` with expressions as the arguments of its macros."""
     parts, done, start, depth = [], 0, 0, 0
-    for token in _SV_MACRO_CALL.finditer(source):  # a comment, a string, a macro call, `(` or `)`
+    for token in _SV_MACRO_CALL.finditer(source):
         if not depth:
             start, depth = token.end(), int(token[1] is not None)
         elif token.lastindex:
             depth += -1 if token[3] else 1
-            if not depth and b"##" in (arguments := source[start:token.start()]):
-                parts += source[done:start], re.sub(rb"[^\r\n\\]", b" ", arguments)
+            if not depth:
+                text = source[start:token.start()]
+                parts += source[done:start], _blank(text) if _SV_COVERAGE.search(text) else _SV_SEQUENCE.sub(
+                    lambda operator: b"&&" + _blank(operator[0][2:]), text)
                 done = token.start()
     return b"".join([*parts, source[done:]])
 
-def _sv_strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", lambda comment: "\n" * comment[0].count("\n"), text, flags=re.DOTALL)
-    return re.sub(r"//.*", "", text)
 
-def _sv_split_type_list(text: str) -> list[str]:
-    parts: list[str] = []
-    depth = 0
-    start = 0
-    for idx, ch in enumerate(text):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth = max(0, depth - 1)
-        elif ch == "," and depth == 0:
-            item = text[start:idx].strip()
-            if item:
-                parts.append(item)
-            start = idx + 1
-    item = text[start:].strip()
-    if item:
-        parts.append(item)
-    return parts
+def _readable(source: bytes) -> bytes:
+    source = _SV_CONDITIONS.sub(_hide_conditions, source.replace(b"\r\n", b"\n"))
+    source = _SV_LIST_INCLUDE.sub(_hide_includes, source)
+    source = _SV_BARE_PROTOTYPE.sub(rb"\1void ", source)
+    source = _SV_INDEX.sub(lambda index: index[0] if index[0][:1] == b"\\" else re.sub(
+        rb"(?<=\w)\.(?=[A-Za-z_])", b"_", index[0]), source)
+    source = _SV_MACRO_NAME.sub(
+        lambda macro: (macro[1] or macro[3]) + b"\\" + re.sub(rb"\s", b"", macro[2] or macro[4]) + b" ",
+        _SV_MACRO_PATH.sub(b"__", source))
+    return _plain_arguments(source) if _SV_SEQUENCE.search(source) or _SV_COVERAGE.search(source) else source
 
-def _sv_collect_type_refs(type_text: str, generic: bool = False,
-                          skip: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
-    refs: list[tuple[str, str]] = []
-    text = type_text.strip()
-    if not text:
-        return refs
-    head = re.match(r"([A-Za-z_]\w*)", text)
-    if head:
-        name = head.group(1)
-        # `skip` carries the enclosing class's `#(type T = ...)` parameters so
-        # they are not mistaken for referenced types.
-        if name not in _SV_BUILTIN_TYPES and name not in _SV_NON_TYPE_WORDS and name not in skip:
-            refs.append((name, "generic_arg" if generic else "type"))
-    params = re.search(r"#\s*\((" + _SV_PARENS_INNER + r")\)", text)
-    if params:
-        for arg in _sv_split_type_list(params.group(1)):
-            refs.extend(_sv_collect_type_refs(arg, generic=True, skip=skip))
-    return refs
 
-def _augment_systemverilog_semantics(
-    raw: str,
-    stem: str,
-    str_path: str,
-    file_nid: str,
-    nodes: list[dict],
-    edges: list[dict],
-    seen_ids: set[str],
-) -> None:
-    label_to_nid = {node["label"]: node["id"] for node in nodes}
+def _child(node: Node | None, *types: str) -> Node | None:
+    """First direct child of one of ``types``."""
+    if node is not None:
+        for child in node.children:
+            if child.type in types:
+                return child
+    return None
 
-    def line_for(offset: int) -> int:
-        return text.count("\n", 0, offset) + 1
 
-    def add_node(nid: str, label: str, line: int) -> None:
-        if nid not in seen_ids:
-            seen_ids.add(nid)
-            nodes.append({"id": nid, "label": label, "file_type": "code",
-                          "source_file": str_path, "source_location": f"L{line}",
-                          "confidence_score": 1.0})
-        label_to_nid[label] = nid
+def _ident(node: Node | None, source: bytes) -> str:
+    """An identifier's name; ``\\bus `` and ``bus`` are the same name (5.6.1)."""
+    if node is None:
+        return ""
+    text = _read_text(node, source)
+    return text[1:].rstrip() if text.startswith("\\") else text
 
-    def ensure_type(label: str, line: int) -> str:
-        if label in label_to_nid:
-            return label_to_nid[label]
-        nid = _make_id(stem, label)
-        add_node(nid, label, line)
+
+def _line(node: Node) -> int:
+    """Line of a declaration, past the ``(* attributes *)`` in front of it."""
+    for child in node.children:
+        if child.type in _SV_HEADERS:
+            return _line(child)
+        if child.type != "attribute_instance":
+            return child.start_point[0] + 1
+    return node.start_point[0] + 1
+
+
+def _declared_type(node: Node | None) -> Node | None:
+    """The ``data_type`` that a variable, net, port or function is declared with."""
+    while node is not None and node.type != "data_type":
+        node = _child(node, "data_type", *_SV_TYPE_WRAPPERS)
+    return node
+
+
+def _type_name(node: Node | None, source: bytes) -> str:
+    """The user-defined type a type node names, ``""`` for a built-in one.
+
+    ``virtual bus_if.master`` names the interface ``bus_if``: what follows the
+    dot is a modport. ``pkg::queue #(int)::entry_t`` is ``pkg::queue::entry_t``.
+    """
+    names: list[str] = []
+    stack = [node] if node is not None else []
+    while stack and (current := stack.pop()).type != ".":
+        if current.type in _SV_IDENTIFIERS:
+            names.append(_ident(current, source))
+        elif current is node or current.type in ("class_type", "class_scope", "package_scope"):
+            stack.extend(reversed(current.children))
+    return "" if names and names[0] in _SV_BUILTIN_CLASSES else "::".join(names)
+
+
+def _text(nodes: list[Node], source: bytes) -> str:
+    """What the nodes say, without comments and with a space only where two
+    words meet: ``fifo #( item )`` and ``fifo#(item)`` are the same type."""
+    text = ""
+    stack = nodes[::-1]
+    while stack:
+        current = stack.pop()
+        if current.child_count:
+            stack.extend(reversed(current.children))
+        elif not current.type.endswith("comment") and current.type != "interface":  # `virtual interface bus_if`
+            word = _read_text(current, source)
+            text += f" {word}" if text[-1:].isalnum() and word[:1].isalnum() else word
+    return text
+
+
+def _type_refs(node: Node | None, source: bytes) -> Iterator[tuple[str, Node, bool]]:
+    """``(name, node, is type argument)`` for every type a type node mentions."""
+    stack = [node] if node is not None else []
+    while stack:
+        current = stack.pop()
+        if current.type in ("data_type", "class_type", "interface_class_type", "enum_base_type", *_SV_IDENTIFIERS) \
+                and _child(current, "class_type") is None and (name := _type_name(current, source)):
+            yield name, current, False
+        # `pkg::list #(item)::node_t [3:0]` keeps what is before the last `::` apart.
+        qualifier = _child(_child(current, "class_scope"), "class_type")
+        for child in reversed([*(qualifier.children if qualifier is not None else ()), *current.children]):
+            if child.type == "param_expression":
+                yield from _argument_refs(child, source)
+            elif child.type in (
+                "data_type", "class_type", "data_type_or_void", "enum_base_type", "struct_union_member",
+                "parameter_value_assignment", "list_of_parameter_value_assignments",
+                "ordered_parameter_assignment", "named_parameter_assignment",
+            ):
+                stack.append(child)
+
+
+def _argument_refs(node: Node, source: bytes) -> Iterator[tuple[str, Node, bool]]:
+    """Types named by one ``#(...)`` argument. A plain name is taken for a type:
+    the grammar cannot tell ``#(packet_t)`` from ``#(WIDTH)``."""
+    if (named := _child(node, "data_type")) is not None:
+        for name, where, _ in _type_refs(named, source):
+            yield name, where, True
+        return
+    while node.child_count == 1:
+        node = node.children[0]
+    if node.type in _SV_IDENTIFIERS:
+        yield _ident(node, source), node, True
+
+
+@dataclass
+class _Scope:
+    """A region of the file, with the names declared in it."""
+
+    nid: str
+    kind: str
+    outer: "_Scope | None" = None
+    # The types in `#(type T = packet, int W = 8)` with their defaults, "" for none.
+    type_params: dict[str, str] = field(default_factory=dict)
+    types: dict[str, str] = field(default_factory=dict)  # class or typedef -> node id
+    # Variables, ports, arguments and parameters, which `#(...)` may name as well.
+    variables: set[str] = field(default_factory=set)
+    # A module or class without its own end keyword. The parser gave up in it, or
+    # the `ifdef and the `else variant of its header share one body. The next one
+    # is not declared inside, though the parser sees it there.
+    is_unclosed: bool = False
+    # Another file may declare a name here: a base class, an imported package or
+    # an included file. It goes before what this file declares further out.
+    is_open: bool = False
+
+    def outwards(self) -> Iterator["_Scope"]:
+        scope: _Scope | None = self
+        while scope is not None:
+            yield scope
+            scope = scope.outer
+
+    def is_type_param(self, name: str) -> bool:
+        return any(name.partition("::")[0] in scope.type_params for scope in self.outwards())
+
+
+class _SvFile:
+    """Nodes and edges of one source file."""
+
+    def __init__(self, path: Path, source: bytes) -> None:
+        self.source = source
+        self.str_path = str(path)
+        self.stem = _file_stem(path)
+        self.nodes: list[dict] = []
+        self.edges: list[dict] = []
+        self.by_id: dict[str, dict] = {}
+        self.name_of_id: dict[str, tuple[str, str, str]] = {}
+        self.scopes: dict[str, _Scope] = {}
+        self.units: dict[tuple[bool, str], str] = {}  # (is a package, name) -> node id
+        self.used_packages: set[tuple[str, str]] = set()
+        self.prototypes: set[str] = set()  # `extern` members whose body is not seen yet
+        self.unread = 0  # line of the first declaration that the parser gave up on
+        # Bound by finish(), when every declaration of the file is known.
+        self.references: list[tuple[str, str, str, str | None, int, _Scope, dict]] = []
+        self.root = self.open_scope(_make_id(self.str_path), "file", None)
+        self.add_node(self.claim_id(self.root.nid, "file", "", path.name), path.name, None, 1)
+        self.handlers = {
+            **dict.fromkeys(_SV_UNITS, self.visit_unit),
+            **dict.fromkeys(("class_declaration", "interface_class_declaration"), self.visit_class),
+            **dict.fromkeys(_SV_CALLABLES, self.visit_callable),
+            **dict.fromkeys(_SV_ITEMS, self.visit_item),
+            **dict.fromkeys(_SV_INSTANTIATIONS, self.visit_instance),
+            **dict.fromkeys(("data_declaration", "class_property", "for_variable_declaration", "net_declaration",
+                             "tf_port_declaration"), self.visit_variables),
+            **dict.fromkeys(("seq_block", "par_block", "loop_statement", "generate_block"), self.visit_block),
+            **dict.fromkeys(("ansi_port_declaration", "port_declaration"), self.visit_port),
+            **dict.fromkeys(("tf_port_list", "class_constructor_arg_list"), self.visit_arguments),
+            **dict.fromkeys(("parameter_declaration", "local_parameter_declaration",
+                             "parameter_port_declaration"), self.visit_parameter),
+            "param_assignment": self.visit_value_parameter,
+            "type_assignment": self.visit_type_parameter,
+            "type_declaration": self.visit_typedef,
+            "package_import_declaration": self.visit_import,
+            **dict.fromkeys(("include_compiler_directive", "block_comment"), self.visit_include),
+            "bind_directive": self.visit_bind,
+            "package_scope": self.visit_package_scope,
+            "ERROR": self.visit_pieces,
+            # Lists functions that the interface declares elsewhere.
+            "modport_tf_ports_declaration": lambda node, scope: None,
+        }
+
+    # -- the graph -----------------------------------------------------------
+
+    def add_node(self, nid: str, label: str, kind: str | None, line: int | None) -> None:
+        if nid in self.by_id:
+            return
+        node = {"id": nid, "label": label, "file_type": "code",
+                "source_file": self.str_path if line else "",
+                "source_location": f"L{line}" if line else "",
+                "confidence_score": 1.0}
+        if kind:
+            node["metadata"] = {"language": "systemverilog", "kind": kind}
+        self.by_id[nid] = node
+        self.nodes.append(node)
+
+    def add_edge(self, source: str, target: str, relation: str, line: int,
+                 context: str | None = None, **extra: object) -> None:
+        self.edges.append({
+            "source": source, "target": target, "relation": relation,
+            "confidence": "EXTRACTED", "confidence_score": 1.0,
+            "source_file": self.str_path, "source_location": f"L{line}", "weight": 1.0,
+            **extra, **({"context": context} if context else {}),
+        })
+
+    def claim_id(self, plain: str, name_space: str, scope_nid: str, name: str) -> str:
+        """``plain``, or a salted id if another declaration has it: ids fold case
+        and drop a leading ``_``, so ``Fifo`` and ``fifo`` would share a node."""
+        key = (name_space, scope_nid, name)
+        if self.name_of_id.setdefault(plain, key) == key:
+            return plain
+        # The path of the project must not show in the id.
+        place = scope_nid.removeprefix(_make_id(self.stem))
+        salted = _make_id(plain, decl_salt("\0".join((name_space, place, name))))
+        self.name_of_id[salted] = key
+        return salted
+
+    def declare(self, name: str, kind: str, scope: _Scope, line: int) -> str:
+        """Add the node of a declaration and the edges that place it."""
+        is_unit = kind in _SV_UNITS.values()
+        if is_unit:
+            nid = self.claim_id(_make_id(self.stem, name), "package" if kind == "package" else "unit", "", name)
+            self.units.setdefault((kind == "package", name), nid)
+        else:
+            # A class keeps its file-level id unless it is nested in another:
+            # two classes of a file may each declare a `cfg`.
+            parent = self.stem if kind == "class" and scope.kind != "class" else scope.nid
+            nid = self.claim_id(_make_id(parent, name), "type", scope.nid, name)
+            scope.types.setdefault(name, nid)
+        self.add_node(nid, name, kind, line)
+        self.add_edge(scope.nid, nid, "contains", line)
         return nid
 
-    def add_edge(src: str, target_label: str, relation: str, line: int, context: str | None = None) -> None:
-        tgt = ensure_type(target_label, line)
-        edge = {"source": src, "target": tgt, "relation": relation,
-                "confidence": "EXTRACTED", "confidence_score": 1.0,
-                "source_file": str_path, "source_location": f"L{line}", "weight": 1.0}
-        if context:
-            edge["context"] = context
-        edges.append(edge)
+    def open_scope(self, nid: str, kind: str, outer: _Scope | None,
+                   type_params: dict[str, str] | None = None) -> _Scope:
+        # The `ifdef variants of one module share a node, and so a scope.
+        return self.scopes.setdefault(nid, _Scope(nid, kind, outer, type_params or {}))
 
-    text = _sv_strip_comments(raw)
-    # Consuming `endclass` (rather than a lookahead) makes each match own its
-    # terminator, so back-to-back or malformed classes cannot bleed bodies.
-    class_re = re.compile(
-        r"\b(?:(interface)\s+)?class\s+(\w+)([^;{]*)\s*;(.*?)\bendclass\b",
-        re.DOTALL,
-    )
-    for match in class_re.finditer(text):
-        class_name = match.group(2)
-        header = match.group(3) or ""
-        body = match.group(4) or ""
-        line, body_line = line_for(match.start()), line_for(match.start(4))
-        # `#(type T = Payload)` declares `T` as a class type parameter, not a
-        # referenced type — collect these to skip below.
-        type_params = frozenset(re.findall(r"\btype\s+(\w+)", header))
-        class_nid = _make_id(stem, class_name)
-        add_node(class_nid, class_name, line)
-        edges.append({"source": file_nid, "target": class_nid, "relation": "defines",
-                      "confidence": "EXTRACTED", "confidence_score": 1.0,
-                      "source_file": str_path, "source_location": f"L{line}", "weight": 1.0})
+    def refer(self, source: str, name: str, relation: str, line: int, scope: _Scope,
+              context: str | None = None, **extra: object) -> None:
+        if name and name[0] != "`" and not scope.is_type_param(name):
+            self.references.append((source, name, relation, context, line, scope, extra))
 
-        ext = re.search(r"\bextends\s+(\w+)", header)
-        if ext:
-            add_edge(class_nid, ext.group(1), "inherits", line)
-        impl = re.search(r"\bimplements\s+([^;{]+)", header)
-        if impl:
-            for iface_name in _sv_split_type_list(impl.group(1)):
-                add_edge(class_nid, iface_name.split("#", 1)[0].strip(), "implements", line)
+    def refer_types(self, source: str, node: Node | None, context: str, scope: _Scope,
+                    arguments_only: bool = False) -> None:
+        """References from ``source`` to every type a type node mentions."""
+        for name, where, is_argument in _type_refs(node, self.source):
+            if is_argument or not arguments_only:
+                self.refer(source, name, "references", where.start_point[0] + 1, scope,
+                           "generic_arg" if is_argument else context)
 
-        # A `task` method's own locals (and any typed declaration inside its
-        # body) must not leak into the field scan below, exactly like a
-        # function's body already doesn't - so both get stripped the same way.
-        body_without_methods = re.sub(
-            r"\bfunction\b.*?\bendfunction\b",
-            lambda m: "\n" * m.group(0).count("\n"),
-            body,
-            flags=re.DOTALL,
-        )
-        body_without_methods = re.sub(
-            r"\btask\b.*?\bendtask\b",
-            lambda m: "\n" * m.group(0).count("\n"),
-            body_without_methods,
-            flags=re.DOTALL,
-        )
-        # Optional leading class-property qualifiers (rand/local/protected/etc.)
-        # must be consumed: otherwise a qualified field like `rand Config x;`
-        # (three tokens) fails the `<type> <name>;` shape and its type reference
-        # is silently dropped.
-        for field in re.finditer(r"^\s*(?:(?:rand|randc|local|protected|static|const|automatic|var)\s+)*([A-Za-z_]\w*(?:\s*#\s*\([^;]+?\))?)\s+\w+\s*;", body_without_methods, re.MULTILINE):
-            # Count to the start of the type token (group 1), not the match
-            # start: `^\s*` consumes the leading newline(s), so field.start()
-            # would resolve to the class's line instead of the field's.
-            field_line = body_line + body_without_methods.count("\n", 0, field.start(1))
-            for ref_name, role in _sv_collect_type_refs(field.group(1), skip=type_params):
-                add_edge(class_nid, ref_name, "references", field_line, "generic_arg" if role == "generic_arg" else "field")
+    # -- binding -------------------------------------------------------------
 
-        for fm in _SV_FUNC_RE.finditer(body):
-            return_type, func_name, params = fm.group(1), fm.group(2), fm.group(3)
-            func_line = body_line + body.count("\n", 0, fm.start())
-            func_nid = _make_id(class_nid, func_name)
-            add_node(func_nid, func_name, func_line)
-            edges.append({"source": class_nid, "target": func_nid, "relation": "method",
-                          "confidence": "EXTRACTED", "confidence_score": 1.0,
-                          "source_file": str_path, "source_location": f"L{func_line}", "weight": 1.0})
-            if return_type:
-                for ref_name, role in _sv_collect_type_refs(return_type, skip=type_params):
-                    add_edge(func_nid, ref_name, "references", func_line, "generic_arg" if role == "generic_arg" else "return_type")
-            for param in _sv_split_type_list(params):
-                pm = _SV_PARAM_RE.match(param)
-                if not pm:
-                    continue
-                for ref_name, role in _sv_collect_type_refs(pm.group(1), skip=type_params):
-                    add_edge(func_nid, ref_name, "references", func_line, "generic_arg" if role == "generic_arg" else "parameter_type")
+    def find_type(self, name: str, scope: _Scope) -> str | None:
+        """Node id of the class or typedef ``name`` means in ``scope``, if this
+        file is enough to tell. ``pkg::`` is the class or package itself."""
+        first, *members = name.split("::")
+        nid = None
+        for current in scope.outwards():
+            if (nid := current.types.get(first)) or current.is_open:
+                break
+        else:
+            nid = self.units.get((bool(members), first))
+        for member in filter(None, members):
+            inner = self.scopes.get(nid or "")
+            nid = inner.types.get(member) if inner else None
+        return nid
 
-        for tm in _SV_TASK_RE.finditer(body):
-            task_name, params = tm.group(1), tm.group(2)
-            task_line = body_line + body.count("\n", 0, tm.start())
-            task_nid = _make_id(class_nid, task_name)
-            add_node(task_nid, task_name, task_line)
-            edges.append({"source": class_nid, "target": task_nid, "relation": "method",
-                          "confidence": "EXTRACTED", "confidence_score": 1.0,
-                          "source_file": str_path, "source_location": f"L{task_line}", "weight": 1.0})
-            for param in _sv_split_type_list(params):
-                pm = _SV_PARAM_RE.match(param)
-                if not pm:
-                    continue
-                for ref_name, role in _sv_collect_type_refs(pm.group(1), skip=type_params):
-                    add_edge(task_nid, ref_name, "references", task_line, "generic_arg" if role == "generic_arg" else "parameter_type")
+    def stub(self, name: str, kind: str) -> str:
+        """A sourceless node for a name that another file declares. The salt
+        keeps `Fifo` apart from `fifo`, and both from a file ``fifo.sv``. The
+        name stays last: an update looks there for who waits for a new file."""
+        nid = _make_id(decl_salt(name), Path(name).stem)
+        self.add_node(nid, name, kind, None)
+        return nid
+
+    def finish(self) -> None:
+        for source, name, relation, context, line, scope, extra in self.references:
+            if relation == "imports_from":
+                target = self.units.get((True, name)) or self.stub(name, "package")
+            elif context == "value" and "::" not in name:
+                target = self.find_type(f"{name}::", scope) or self.stub(name, "package")
+                if any(target == around.nid for around in scope.outwards()):
+                    continue  # a constant of the class or package around it
+            elif relation == "instantiates":
+                target = self.units.get((False, name)) or self.stub(name, "module")
+            else:
+                target = self.find_type(name, scope)
+                if target is None:
+                    if context == "generic_arg" and any(name in s.variables for s in scope.outwards()):
+                        continue  # `#(WIDTH)`
+                    target = self.stub(name, "type")
+            if target != source:
+                self.add_edge(source, target, relation, line, context, **extra)
+
+    # -- walking -------------------------------------------------------------
+
+    def visit_children(self, node: Node, scope: _Scope) -> None:
+        # Iterative: a long `a | b | c ...` nests as deep as it is long.
+        stack = node.children[::-1]
+        while stack:
+            child = stack.pop()
+            handler = self.handlers.get(child.type)
+            if handler is not None:
+                handler(child, scope)
+            else:
+                stack.extend(reversed(child.children))
+
+    def visit_pieces(self, node: Node, scope: _Scope) -> _Scope:
+        """A file, or what the parser salvaged from a declaration it could not
+        finish: the pieces after a header belong to it, up to its end. Returns
+        the scope that is still open there."""
+        for place, child in enumerate(node.children):
+            following = node.children[place + 1:place + 2]
+            if child.type in _SV_HEADERS:
+                scope = self.open_unit(child, child, _SV_HEADERS[child.type], scope)
+                self.visit_children(child, scope)
+            elif child.type in ("module_keyword", "package") and following and following[0].type in _SV_IDENTIFIERS:
+                scope = self.open_unit(child, node, child.type.removesuffix("_keyword"), scope)
+            elif child.type == "class" and (place == 0 or node.children[place - 1].type != "typedef"):
+                scope = self.open_class(node.children[place:], scope)
+            elif child.type in ("endmodule", "endinterface", "endprogram", "endprimitive", "endpackage", "endclass"):
+                scope = scope.outer or scope
+            elif child.type in ("module_keyword", "interface", "program", "package", "class", "function", "task"):
+                self.unread = self.unread or child.start_point[0] + 1
+            else:
+                scope = self.handlers.get(child.type, self.visit_children)(child, scope) or scope
+        return scope
+
+    def visit_block(self, node: Node, scope: _Scope) -> None:
+        # Not a node of its own, but its variables hide those around it.
+        self.visit_children(node, _Scope(scope.nid, scope.kind, scope))
+
+    def visit_unit(self, node: Node, scope: _Scope) -> _Scope | None:
+        if node.children[0].type == "extern":
+            return None  # announces a module that is defined elsewhere
+        # `module m (.*);` has its name on the declaration itself.
+        header = _child(node, *_SV_HEADERS) or node
+        inner = self.open_unit(node, header, _SV_UNITS[node.type], scope)
+        if not node.children[-1].is_missing:
+            self.visit_children(node, inner)
+            return inner.outer if inner is scope else scope
+        inner.is_unclosed = True  # the parser closed it at the first error in it: the rest follows
+        for child in node.children:
+            inner = self.handlers.get(child.type, self.visit_children)(child, inner) or inner
+        return inner
+
+    def open_unit(self, node: Node, header: Node, kind: str, scope: _Scope) -> _Scope:
+        name = _ident(_child(header, *_SV_IDENTIFIERS), self.source)
+        if not name:
+            return scope
+        while scope.is_unclosed and scope.outer is not None:
+            scope = scope.outer
+        inner = self.open_scope(self.declare(name, kind, scope, _line(node)), kind, scope)
+        inner.type_params |= self.type_params(_child(header, "parameter_port_list"))
+        return inner
+
+    def type_params(self, ports: Node | None) -> dict[str, str]:
+        """The types declared by ``#(type T = packet, int W = 8)``."""
+        names: dict[str, str] = {}
+        stack = [ports] if ports is not None else []
+        while stack:
+            current = stack.pop()
+            if current.type == "type_assignment":
+                names[_ident(current.child_by_field_name("name"), self.source)] = \
+                    _type_name(current.child_by_field_name("value"), self.source)
+            else:
+                stack.extend(reversed(current.children))
+        return names
+
+    def visit_class(self, node: Node, scope: _Scope) -> _Scope | None:
+        inner = self.open_class(node.children, scope)
+        inner.is_unclosed |= any(n.is_missing for n in node.children)
+        self.visit_children(node, inner)
+        return inner if inner.is_unclosed else inner.outer
+
+    def open_class(self, header: list[Node], scope: _Scope) -> _Scope:
+        """Declare the class whose header the nodes start with."""
+        name = _ident(next((n for n in header if n.type in (*_SV_IDENTIFIERS, ";")), None), self.source)
+        if name in ("", ";"):
+            return scope
+        while scope.kind == "class" and scope.is_unclosed and scope.outer is not None:
+            scope = scope.outer
+        line = next(n for n in header if n.type != "attribute_instance").start_point[0] + 1
+        nid = self.declare(name, "class", scope, line)
+        inner = self.open_scope(nid, "class", scope, self.type_params(
+            next((n for n in header if n.type == "parameter_port_list"), None)))
+        is_interface = any(n.type == "interface" for n in header)
+        for previous, base in zip(header, header[1:]):
+            if base.type == ";":
+                break
+            if base.type not in ("class_type", "interface_class_type"):
+                continue
+            base_name, extra = _type_name(base, self.source), {}
+            # `extends `BASE` leaves its backquote in an ERROR node.
+            if (is_macro := previous.type == "ERROR") or inner.is_type_param(base_name):
+                # The user of the class decides what it extends. Without a word
+                # from them that is the parameter's default.
+                base_name = "" if is_macro else inner.type_params.get(base_name, "")
+                extra = {"confidence": "INFERRED", "confidence_score": 0.85}
+            inner.is_open = True
+            implements = base.type == "interface_class_type" and not is_interface
+            self.refer(nid, base_name, "implements" if implements else "inherits", line, scope, **extra)
+            self.refer_types(nid, base, "type", inner, arguments_only=True)
+        return inner
+
+    def visit_typedef(self, node: Node, scope: _Scope) -> None:
+        self.visit_children(node, scope)
+        declared = _child(node, "data_type")
+        name = _ident(node.child_by_field_name("type_name"), self.source)
+        # `typedef class x;` only announces a name.
+        if declared is None or not name or _has_multiline_error(declared):
+            return
+        nid = self.declare(name, "typedef", scope, _line(node))
+        is_struct = _child(declared, "struct_union") is not None
+        self.refer_types(nid, declared, "field" if is_struct else "type", scope)
+
+    def visit_item(self, node: Node, scope: _Scope) -> None:
+        owner = self.owner(node, scope)
+        name = _ident(_child(node, *_SV_IDENTIFIERS), self.source)
+        if name:
+            nid = self.declare(name, _SV_ITEMS[node.type], owner, _line(node))
+            self.note_prototype(node, nid)
+            owner = self.open_scope(nid, _SV_ITEMS[node.type], owner)
+        self.visit_children(node, owner)
+
+    def owner(self, node: Node, scope: _Scope) -> _Scope:
+        """The class that ``function void driver::run();`` belongs to, or ``scope``."""
+        qualifier = _type_name(_child(_child(node, "class_scope"), "class_type"), self.source)
+        if not qualifier:
+            return scope
+        return self.open_scope(self.find_type(qualifier, scope) or self.stub(qualifier, "class"), "class", scope)
+
+    def note_prototype(self, node: Node, nid: str) -> None:
+        """An ``extern`` member's node points at its body once that is seen."""
+        if node.type.endswith("_prototype"):
+            self.prototypes.add(nid)
+        elif nid in self.prototypes:
+            self.prototypes.remove(nid)
+            self.by_id[nid]["source_location"] = f"L{_line(node)}"
+
+    def visit_callable(self, node: Node, scope: _Scope) -> None:
+        kind = _SV_CALLABLES[node.type]
+        head = _child(node, "function_body_declaration", "task_body_declaration") or node
+        name = "new" if kind == "constructor" else _ident(head.child_by_field_name("name"), self.source)
+        if not name:
+            return self.visit_children(node, scope)
+        owner, line = self.owner(head, scope), _line(node)
+        nid = self.claim_id(_make_id(owner.nid, name), "callable", owner.nid, name)
+        is_method = owner.kind == "class"
+        if nid not in self.by_id:
+            self.add_node(nid, f".{name}()" if is_method else f"{name}()", kind, line)
+            self.add_edge(owner.nid, nid, "method" if is_method else "contains", line)
+        self.note_prototype(node, nid)
+        inner = self.open_scope(nid, kind, owner)
+        self.refer_types(nid, _declared_type(head), "return_type", inner)
+        self.visit_children(node, inner)
+
+    def visit_arguments(self, ports: Node, inner: _Scope) -> None:
+        for item in ports.children:
+            item = _child(item, "tf_port_item") or item
+            self.refer_types(inner.nid, _declared_type(item), "parameter_type", inner)
+            self.declare_variable(item, inner)
+            self.visit_children(item, inner)
+
+    def declare_variable(self, node: Node, scope: _Scope) -> None:
+        """Record the variable ``node`` declares, or is the name of."""
+        name = node if node.type in _SV_IDENTIFIERS else _child(node, *_SV_IDENTIFIERS)
+        scope.variables.add(_ident(name, self.source))
+
+    def visit_variables(self, node: Node, scope: _Scope) -> None:
+        error = _child(node, "ERROR")
+        if error is not None and error.children and error.children[0].type == ":":
+            return  # `cp_rd: coverpoint ...` in a covergroup that a macro opens
+        declared = _declared_type(node)
+        if declared is None:
+            declared = _child(node, *_SV_IDENTIFIERS)  # `bus_t bus;` reads as a net of the net type `bus_t`
+        if node.type == "tf_port_declaration":
+            self.refer_types(scope.nid, declared, "parameter_type", scope)
+        elif scope.kind not in _SV_CALLABLES.values():
+            self.refer_types(scope.nid, declared, "field", scope)
+        names = _child(node, *_SV_NAME_LISTS)
+        for item in names.children if names is not None else [node]:
+            self.declare_variable(item, scope)
+        self.visit_children(node, scope)
+
+    def visit_port(self, node: Node, scope: _Scope) -> None:
+        declared, header = _declared_type(node), _child(node, "interface_port_header")
+        if header is not None:
+            declared = header.child_by_field_name("interface_name")
+        self.refer_types(scope.nid, declared, "parameter_type", scope)
+        scope.variables.add(_ident(node.child_by_field_name("port_name"), self.source))
+        self.visit_children(node, scope)
+
+    def visit_parameter(self, node: Node, scope: _Scope) -> None:
+        self.refer_types(scope.nid, _declared_type(node), "type", scope)
+        self.visit_children(node, scope)
+
+    def visit_value_parameter(self, node: Node, scope: _Scope) -> None:
+        scope.variables.add(_ident(_child(node, *_SV_IDENTIFIERS), self.source))
+        self.visit_children(node, scope)
+
+    def visit_type_parameter(self, node: Node, scope: _Scope) -> None:
+        default = node.child_by_field_name("value")
+        scope.type_params.setdefault(_ident(node.child_by_field_name("name"), self.source),
+                                     _type_name(default, self.source))
+        self.refer_types(scope.nid, default, "type", scope)
+        self.visit_children(node, scope)
+
+    def visit_import(self, node: Node, scope: _Scope) -> None:
+        for item in node.children:
+            if item.type == "package_import_item":
+                package = _ident(_child(item, *_SV_IDENTIFIERS), self.source)
+                self.refer(scope.nid, package, "imports_from", node.start_point[0] + 1, scope, "import")
+                scope.is_open = self.scopes[scope.nid].is_open = True
+
+    def visit_include(self, node: Node, scope: _Scope) -> None:
+        """`include pastes a file into the scope it is written in, with all that it declares."""
+        if re.match(r'(?:`|/\*\x01)include\s*(?:"[^"]+"|<[^>]+>)', _read_text(node, self.source)):
+            scope.is_open = self.scopes[scope.nid].is_open = True
+
+    def add_instances(self, node: Node, name: str, parent: str, scope: _Scope, context: str | None = None) -> None:
+        """An edge for each instance in ``fifo u_rx (...), u_tx (...);``."""
+        instances = [child for child in node.children if child.type in ("hierarchical_instance", "udp_instance")]
+        for place, instance in enumerate(instances or [node]):  # a checker_instantiation has the name itself
+            named = _ident(_child(_child(instance, "name_of_instance"), *_SV_IDENTIFIERS), self.source)
+            self.refer(parent, name, "instantiates", (instance if place else node).start_point[0] + 1, scope, context,
+                       **({"instance": named} if named else {}))
+
+    def visit_instance(self, node: Node, scope: _Scope) -> None:
+        if scope.kind == "class":  # a class has none: this is `cross a, b;` after a macro that the parser could not read
+            self.visit_children(node, scope)
+            return
+        name = _ident(node.child_by_field_name("instance_type"), self.source)
+        self.add_instances(node, name, scope.nid, scope)
+        for child in node.children:
+            if child.type == "parameter_value_assignment":
+                for argument, where, _ in _type_refs(child, self.source):
+                    if "::" in argument:  # a plain name is mostly a constant here
+                        self.refer(scope.nid, argument, "references", where.start_point[0] + 1, scope,
+                                   "generic_arg")
+        self.visit_children(node, scope)
+
+    def visit_bind(self, node: Node, scope: _Scope) -> None:
+        """``bind target checker u_chk (...);`` instantiates inside ``target``."""
+        instance = _child(node, *_SV_INSTANTIATIONS)
+        if instance is None:
+            return
+        parent = scope.nid  # `bind top.u_a.u_b ...` does not name the module, nor does bind `CORE
+        target = _ident(_child(_child(node, "bind_target_scope"), *_SV_IDENTIFIERS), self.source)
+        if target and target[0] != "`":
+            parent = self.units.get((False, target)) or self.stub(target, "module")
+        self.add_instances(instance, _ident(instance.child_by_field_name("instance_type"), self.source),
+                           parent, scope, "bind")
+
+    def visit_package_scope(self, node: Node, scope: _Scope) -> None:
+        """``pkg::WIDTH`` in an expression. Constants are not in the graph, so
+        what the code depends on is the package, or the class that reads the
+        same. ``pkg::state_t'(x)`` names a type."""
+        package, holder = _ident(_child(node, *_SV_IDENTIFIERS), self.source), node.parent
+        if holder is None or not package or package in _SV_BUILTIN_CLASSES:
+            return
+        line = node.start_point[0] + 1
+        if holder.type == "casting_type":
+            self.refer(scope.nid, _text(holder.children, self.source), "references", line, scope, "value")
+        elif holder.type in ("primary", "constant_primary") and (scope.nid, package) not in self.used_packages:
+            self.used_packages.add((scope.nid, package))
+            self.refer(scope.nid, package, "references", line, scope, "value")
+
 
 def extract_verilog(path: Path) -> dict:
-    """Extract modules, functions, tasks, package imports, instantiations, and
-    SystemVerilog class semantics (inherits/implements edges, field/parameter/
-    return-type references) from .v/.sv files."""
+    """Extract modules, interfaces, packages, classes, functions, tasks and
+    typedefs from a .v/.sv file, with the instances, imports, inheritance and
+    type references between them."""
+    parser, error = _get_parser("tree_sitter_systemverilog", "language")
+    if parser is None:
+        return {"nodes": [], "edges": [], "error": error}
     try:
-        import tree_sitter_systemverilog as tsverilog
-        from tree_sitter import Language, Parser
-    except ImportError:
-        return {"nodes": [], "edges": [], "error": "tree_sitter_systemverilog not installed"}
-
-    try:
-        language = Language(tsverilog.language())
-        parser = Parser(language)
-        source = _read_source_bytes(path)
-        tree = parser.parse(_sv_without_delays(source))
-        root = tree.root_node
+        source = _readable(_read_source_bytes(path))
+        root = parser.parse(source).root_node
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}
 
-    stem = _file_stem(path)
-    str_path = str(path)
-    nodes: list[dict] = []
-    edges: list[dict] = []
-    seen_ids: set[str] = set()
-
-    def add_node(nid: str, label: str, line: int) -> None:
-        if nid not in seen_ids:
-            seen_ids.add(nid)
-            nodes.append({"id": nid, "label": label, "file_type": "code",
-                          "source_file": str_path, "source_location": f"L{line}",
-                          "confidence_score": 1.0})
-
-    def add_edge(src: str, tgt: str, relation: str, line: int,
-                 confidence: str = "EXTRACTED", score: float = 1.0) -> None:
-        edges.append({"source": src, "target": tgt, "relation": relation,
-                      "confidence": confidence, "confidence_score": score,
-                      "source_file": str_path, "source_location": f"L{line}", "weight": 1.0})
-
-    file_nid = _make_id(str(path))
-    add_node(file_nid, path.name, 1)
-
-    # Pre-scan module names so an instantiation resolves to a module defined
-    # later in the same file — Verilog allows instantiating a module declared
-    # further down the source (or in any order across the compilation unit).
-    local_modules: set[str] = set()
-
-    def _scan_modules(node) -> None:
-        mn = _sv_module_name(node, source)
-        if mn:
-            local_modules.add(mn)
-        for child in node.children:
-            _scan_modules(child)
-
-    _scan_modules(root)
-
-    # A header opens a module and `endmodule` closes it. The parser may put them
-    # elsewhere than in one `module_declaration` when it cannot read a part between.
-    open_modules: list[str] = []
-
-    def walk(node) -> None:
-        t = node.type
-        module_nid = open_modules[-1] if open_modules else None
-
-        # SystemVerilog class bodies are handled by _augment_systemverilog_semantics
-        # (regex over source text). Skip their subtrees so in-class methods are not
-        # double-emitted here — and with the wrong, return-type-derived name.
-        if t in ("class_declaration", "interface_class_declaration"):
-            return
-
-        mod_name = _sv_module_name(node, source)
-        if mod_name:
-            line = node.start_point[0] + 1
-            nid = _make_id(stem, mod_name)
-            add_node(nid, mod_name, line)
-            add_edge(file_nid, nid, "defines", line)
-            is_extern = node.prev_sibling is not None and node.prev_sibling.type == "extern"
-            if nid != module_nid and not is_extern:  # `ifdef may give one module two headers
-                open_modules.append(nid)
-
-        elif t == "endmodule" and open_modules and not node.is_missing:
-            open_modules.pop()
-
-        # `function_prototype` only appears inside class/interface-class bodies
-        # (skipped above) and nests its name differently; it is intentionally not
-        # handled here.
-        elif t == "function_declaration":
-            fn_body = _sv_child(node, "function_body_declaration")
-            func_name = _sv_name(fn_body, source)
-            if func_name:
-                line = node.start_point[0] + 1
-                parent = module_nid or file_nid
-                nid = _make_id(parent, func_name)
-                add_node(nid, f"{func_name}()", line)
-                add_edge(parent, nid, "contains", line)
-
-        elif t == "task_declaration":
-            tk_body = _sv_child(node, "task_body_declaration")
-            task_name = _sv_name(tk_body, source)
-            if task_name:
-                line = node.start_point[0] + 1
-                parent = module_nid or file_nid
-                nid = _make_id(parent, task_name)
-                add_node(nid, task_name, line)
-                add_edge(parent, nid, "contains", line)
-
-        elif t == "package_import_declaration":
-            for child in node.children:
-                if child.type == "package_import_item":
-                    pkg_text = _read_text(child, source)
-                    pkg_name = pkg_text.split("::")[0].strip()
-                    if pkg_name:
-                        line = node.start_point[0] + 1
-                        tgt_nid = _make_id(pkg_name)
-                        add_node(tgt_nid, pkg_name, line)
-                        src_nid = module_nid or file_nid
-                        add_edge(src_nid, tgt_nid, "imports_from", line)
-
-        elif t in ("module_instantiation", "checker_instantiation"):
-            # The `instance_type` field is the instantiated type, not the instance name.
-            if module_nid:
-                type_node = node.child_by_field_name("instance_type")
-                inst_type = _read_text(type_node, source).strip() if type_node else None
-                if inst_type:
-                    line = node.start_point[0] + 1
-                    if inst_type in local_modules:
-                        # The instantiated module is defined in this file: point
-                        # at its definition id (`_make_id(stem, name)`) instead of
-                        # minting a second, bare-id node for the same module. A
-                        # bare `_make_id(name)` never matches the scoped definition
-                        # id, so the module was split into a real definition node
-                        # and a phantom instantiation-target duplicate.
-                        tgt_nid = _make_id(stem, inst_type)
-                    else:
-                        # Defined in another file: emit a SOURCELESS stub so the
-                        # corpus-level rewire collapses it onto the real
-                        # definition. A sourced stub bakes this file's path into
-                        # the id and blocks the rewire — the #1402 phantom
-                        # duplicate the other extractors avoid the same way.
-                        tgt_nid = _make_id(inst_type)
-                        if tgt_nid not in seen_ids:
-                            seen_ids.add(tgt_nid)
-                            nodes.append({
-                                "id": tgt_nid, "label": inst_type,
-                                "file_type": "code", "source_file": "",
-                                "source_location": "", "confidence_score": 1.0,
-                            })
-                    add_edge(module_nid, tgt_nid, "instantiates", line)
-
-        for child in node.children:
-            walk(child)
-
-    walk(root)
-    _augment_systemverilog_semantics(
-        source.decode("utf-8", errors="replace"),
-        stem,
-        str_path,
-        file_nid,
-        nodes,
-        edges,
-        seen_ids,
-    )
-    return {"nodes": nodes, "edges": edges}
+    extracted = _SvFile(path, source)
+    extracted.visit_pieces(root, extracted.root)
+    extracted.finish()
+    result: dict = {"nodes": extracted.nodes, "edges": extracted.edges}
+    if root.has_error:
+        # Macros make errors a common thing. Most of them cost no symbol.
+        result["parse_errors"] = {"multiline_error": bool(extracted.unread),
+                                  "first_error_line": extracted.unread or _first_parse_error_line(root)}
+    return result
