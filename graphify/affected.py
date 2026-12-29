@@ -59,6 +59,9 @@ class AffectedHit:
     via_location: "str | None" = None
     # Every line of the traversed edge in via_file (source_location + also_seen).
     via_lines: "tuple[int, ...]" = ()
+    # The node that the traversed edge leads to, unless that is the seed or one of
+    # its members: only then does `via_relation` say something about the seed.
+    via_node: "str | None" = None
 
 
 def _node_label(graph: nx.Graph, node_id: str) -> str:
@@ -421,6 +424,7 @@ def affected_nodes(
                 queue.append((member, 0))
                 member_queue.append(member)
 
+    own = frozenset(seen)
     supertype_cache: dict[str, list[str]] = {}
     base_member_cache: dict[str, dict[str | None, list[str]]] = {}
     # Overridden members walked without being reported; one that a real edge
@@ -473,6 +477,7 @@ def affected_nodes(
                 via_file=str(data.get("source_file") or "") or None,
                 via_location=str(data.get("source_location") or "") or None,
                 via_lines=tuple(edge_lines(data)),
+                via_node=None if current in own else current,
             )
             hits.append(hit)
             if not queued:
@@ -536,8 +541,10 @@ def format_affected(
             location = f"{hit.via_file or data.get('source_file') or '-'}:{where}"
         else:
             location = _format_location(data)  # honest fallback: the node's own def line
+        # Two steps away, `[calls]` alone would read as a call of the seed.
+        relation = f"{hit.via_relation} {_node_label(graph, hit.via_node)}" if hit.via_node else hit.via_relation
         lines.append(
-            f"- {_node_label(graph, hit.node_id)} [{hit.via_relation}] {location}"
+            f"- {_node_label(graph, hit.node_id)} [{relation}] {location}"
         )
     return "\n".join(lines)
 
