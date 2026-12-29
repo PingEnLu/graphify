@@ -91,6 +91,32 @@ def test_chain_uses_the_dropped_leg(tmp_path):
     assert "no call path" not in text
     assert "visit()" in text and "expand()" in text
 
+
+def test_affected_sees_the_dropped_leg(tmp_path):
+    """A change of either function affects the other one, at each line that calls it."""
+    from graphify.affected import affected_nodes, load_graph
+    from graphify.export import to_json
+
+    twice = MUTUAL["walk.py"].replace("        expand(child)\n", "        expand(child)\n        expand(node)\n")
+    G = _build(tmp_path, {"walk.py": twice})
+    assert to_json(G, {}, str(tmp_path / "graph.json"), force=True)
+    ids = {data["label"]: nid for nid, data in G.nodes(data=True)}
+    for graph in (G, load_graph(tmp_path / "graph.json")):  # undirected, and what the command walks
+        for function, caller, lines in (("visit()", "expand()", (8,)), ("expand()", "visit()", (3, 4))):
+            hits = affected_nodes(graph, ids[function], relations=["calls"])
+            assert [(h.node_id, h.via_file, h.via_lines) for h in hits] == [(ids[caller], "walk.py", lines)]
+
+
+def test_affected_sees_the_dropped_leg_without_a_call_site(tmp_path):
+    """Graphs of older versions only note that there is such a call."""
+    from graphify.affected import affected_nodes
+
+    G = _build(tmp_path, MUTUAL)
+    [kept] = [data for *_e, data in G.edges(data=True) if data.get("reverse_call")]
+    kept["reverse_call"] = True
+    assert [h.node_id for h in affected_nodes(G, kept["_src"], relations=["calls"])] == [kept["_tgt"]]
+
+
 MUTUAL_XFILE = {
     "a.py": (
         "from b import expand\n"

@@ -380,6 +380,16 @@ def _overload_compatible(graph: nx.DiGraph, node: str, members: list[str]) -> li
     return compatible
 
 
+def _mutual_calls(graph: nx.Graph, node: str) -> list[tuple]:
+    """The calls of ``node`` by the functions that it calls itself. Of two such calls the
+    build keeps one edge, which notes in ``reverse_call`` where the other one is (#5944)."""
+    return [
+        (callee, node, {"relation": data.get("relation"), **(stamp if isinstance(stamp, dict) else {})})
+        for _, callee, data in graph.edges(node, data=True)
+        if (stamp := data.get("reverse_call")) and data.get("_src", node) == node
+    ]
+
+
 def affected_nodes(
     graph: nx.Graph,
     seed: str,
@@ -453,7 +463,7 @@ def affected_nodes(
                         incoming.append((data["_src"], current, data))
                 else:
                     incoming.append((neighbor, current, data))
-        for source, _target, data in incoming:
+        for source, _target, data in [*incoming, *_mutual_calls(graph, current)]:
             relation = str(data.get("relation", ""))
             if relation not in relation_set:
                 continue
