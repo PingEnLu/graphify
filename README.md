@@ -533,7 +533,7 @@ Beyond your AI assistant, query `graph.json` straight from the CLI with `graphif
 For precise `file:line` structural lookups (tens of tokens instead of a full subgraph), use the terse lookup subcommands (`--graph path` supported on all of them; same `0`/`3`/`4` exit codes):
 
 - `graphify def NAME` — where a symbol is defined
-- `graphify callers NAME [--depth N]` — call sites of `NAME`, cross-checked against `rg`
+- `graphify callers NAME [--depth N]` — call sites of `NAME` (of a class: of its constructor), cross-checked against `rg`
 - `graphify callees NAME` — symbols called by `NAME`
 - `graphify chain FROM TO` — shortest directed call path between two symbols
 - `graphify importers FILE_OR_MODULE` — files importing a module or file
