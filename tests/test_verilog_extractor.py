@@ -224,6 +224,7 @@ def test_a_class_keeps_its_id_in_a_package(tmp_path):
 
 def test_a_placeholder_says_what_is_missing(tmp_path):
     r = _extract(tmp_path, """\
+`include "defines.vh"
 module top import bus_pkg::*; ();
   leaf u_leaf ();
   state_e state;
@@ -232,7 +233,7 @@ module top import bus_pkg::*; ();
 endmodule
 """)
     assert {(n["label"], n["metadata"]["kind"], n["source_location"]) for n in r["nodes"] if not n["source_file"]} == {
-        ("bus_pkg", "package", ""), ("leaf", "module", ""), ("state_e", "type", ""),
+        ("defines.vh", "file", ""), ("bus_pkg", "package", ""), ("leaf", "module", ""), ("state_e", "type", ""),
         ("cfg_pkg", "package", ""), ("hdr_pkg::hdr_t", "type", ""),
     }
     assert not [e for e in r["edges"] if None in e.values() or "" in e.values()]
@@ -536,6 +537,23 @@ def test_imports_name_the_importing_scope(tmp_path):
     assert [n["source_file"] for n in r["nodes"] if n["label"] == "cfg_pkg"] == [""]
 
 
+def test_includes_lead_to_the_file(tmp_path):
+    """A class file is part of the package that includes it."""
+    r = _extract_all(tmp_path, {
+        "tb/env_pkg.sv": """\
+`include "macros.svh"
+`include `LOCAL_DEFINES
+package env_pkg;
+  `include "driver.svh"
+  `include <vendor.svh>
+endpackage
+""",
+        "tb/driver.svh": "class driver; endclass\n",
+        "inc/macros.svh": "`define W 8\n",
+    })
+    assert _edges(r, "imports") == {("env_pkg.sv", "macros.svh"), ("env_pkg", "driver.svh"), ("env_pkg", "<vendor.svh>")}
+
+
 def test_an_include_in_a_list_does_not_end_the_module(tmp_path):
     r = _extract(tmp_path, """\
 module core (
@@ -560,6 +578,10 @@ module after; endmodule
 """)
     assert _edges(r, "contains") == {("t.sv", "core"), ("t.sv", "short"), ("t.sv", "after")}
     assert _edges(r, "instantiates") == {("core", "leaf")}
+    assert _edges(r, "imports") == {
+        ("core", "ports_a.svh"), ("core", "ports_b.svh"), ("core", "params.svh"), ("core", "pins.svh"),
+        ("short", "ports_a.svh")}
+    assert [e["source_location"] for e in r["edges"] if e["relation"] == "imports"] == ["L3", "L4", "L8", "L12", "L16"]
     assert "parse_errors" not in r
 
 

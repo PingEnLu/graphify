@@ -626,6 +626,19 @@ is an `instantiates` edge with its name in `instance`. Ports, parameters, signal
 text macros have no node. Macros are not expanded, and both branches of an `ifdef` are
 in the graph.
 
+SystemVerilog names bind by scope (IEEE 1800-2017, 26.3): the class and its bases, the
+package around it, then the packages it imports. `include` pastes text, so a class in a
+file of its own belongs to the package that includes the file, and a method in such a
+file to the class whose body includes it. A name binds only where these rules leave one
+declaration. The edge is `EXTRACTED` if the source settles that, and `INFERRED` with
+0.85 if an imported package or an including file outside the scan may declare the name
+too, or if a type parameter has only its default to go by. A base class outside the scan
+is taken to declare no type of that name. Of several files that declare it (vendored
+copies, technology cells) the nearest directory has it, with 0.75. That is a guess: in a
+project that holds a library twice it is often wrong. What is found through a package
+that was chosen in this way has 0.85. A tie keeps a sourceless stub. After a change to
+one Verilog file all of them are bound again, from the AST cache.
+
 Graphs built before these rules keep the old nodes and edges of unchanged Verilog files:
 rebuild them with `graphify extract . --code-only --force`.
 

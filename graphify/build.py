@@ -2435,7 +2435,8 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 # languages of different families, so a config->code reference
                 # (unknown ext, e.g. a manifest) is never mistaken for a phantom.
                 # A .liquid file legitimately references assets of other languages
-                # (assets/x.js); the Liquid extractor only emits file-verified edges.
+                # (assets/x.js), a Verilog file includes C headers; both extractors
+                # only emit file-verified edges.
                 # C and JS/TS import a Verilog file by its path and suffix
                 # (`#include "defs.vh"`, `import top from './top.v?raw'`). An include
                 # that was not found has only the stem of its name as the target.
@@ -2447,7 +2448,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 )
                 if (
                     src_fam is not None and tgt_fam is not None and src_fam != tgt_fam
-                    and src_fam != "liquid" and not by_path
+                    and src_fam not in ("liquid", "verilog") and not by_path
                 ):
                     continue
         # A file-level import or re-export cannot carry useful connectivity when

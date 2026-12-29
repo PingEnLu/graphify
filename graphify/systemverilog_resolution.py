@@ -1,0 +1,544 @@
+"""Corpus-level resolution for Verilog / SystemVerilog.
+
+What a name means depends on the scope it is written in: the class and its
+bases, then the package around it, then the packages that one imports (IEEE
+1800-2017, 26.3). `include pastes text, so the scope around a class that has a
+file of its own is the package that includes the file. What a type parameter
+means is said by whoever uses the class, mostly in ``extends base #(my_cfg)``.
+A single file shows none of this. Here the whole scan is known, in an
+incremental run too: see ``watch._verilog_partners``.
+
+A name is bound only where these rules leave one declaration. The edge is marked
+INFERRED where they cannot rule out another: an imported package outside the
+scan may declare the name too, a type parameter has only its default to go by,
+or the only file that declares a class is one that nothing in the scan includes.
+A base class outside the scan is taken to declare no type of that name. Of
+several modules or files with the wanted name (vendored copies, technology
+cells) the nearest directory has it, INFERRED as well; a tie stays unbound.
+"""
+from __future__ import annotations
+
+import os.path
+import re
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
+from functools import partial
+from itertools import chain
+from pathlib import Path
+
+from graphify.build import _is_file_node_label
+from graphify.rcfile import effective_suffix
+
+SYSTEMVERILOG_SUFFIXES = frozenset({".v", ".vh", ".sv", ".svh"})
+_UNITS = frozenset({"module", "interface", "program", "checker", "primitive"})
+_TYPES = frozenset({"class", "typedef", "covergroup"})
+
+
+@dataclass(frozen=True, eq=False)
+class _Use:
+    """A declaration as it is used somewhere, with what the type parameters
+    around it stand for there: in ``fifo #(item)``, T is ``item``."""
+
+    nid: str
+    types: dict[str, Callable[[], "_Found"]] = field(default_factory=dict)
+
+
+# What a lookup found: the declarations, and whether that is certain. It is not
+# when a class outside the scan, such as a library's base class, may declare the
+# same name closer by.
+_Found = tuple[tuple[_Use, ...], bool]
+
+# A type parameter hides a class of its name, also when nothing shows what it
+# stands for.
+_UNKNOWN = _Use("")
+
+# What a name means at some place in the source.
+_Lookup = Callable[[str], _Found]
+
+
+def _kind(node: dict | None) -> str | None:
+    metadata = node.get("metadata") if node else None
+    if isinstance(metadata, dict) and metadata.get("language") == "systemverilog":
+        return metadata.get("kind")
+    return None
+
+
+def _name(node: dict) -> str:
+    return str(node.get("label", "")).removesuffix("()").removeprefix(".")
+
+
+def _split(text: str, separator: str) -> list[str]:
+    """``text`` cut at every ``separator`` outside of brackets and strings."""
+    parts, depth, start = [], 0, 0
+    for token in re.finditer(rf'"(?:\\.|[^"\\])*+"|[(\[{{)\]}}]|{re.escape(separator)}', text):
+        if token[0] == separator and not depth:
+            parts.append(text[start:token.start()])
+            start = token.end()
+        depth += (token[0] in "([{") - (token[0] in ")]}")
+    return [*parts, text[start:]]
+
+
+def split_arguments(text: str) -> dict[str, str]:
+    """``(item,.D(drv))`` as ``{"0": "item", "D": "drv"}``."""
+    arguments: dict[str, str] = {}
+    for place, argument in enumerate(_split(text[1:-1], ",") if text[1:-1].strip() else ()):
+        if argument.startswith("."):
+            name, _, value = argument[1:].partition("(")
+            arguments[name] = value[:-1]
+        else:
+            arguments[str(place)] = argument
+    return arguments
+
+
+class Places:
+    """Where the declarations of a scan stand."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.sources: dict[str, str] = {}  # node id -> file, "" for a name that no file declares
+        self._directories: dict[str, tuple[str, ...]] = {}
+
+    def directories(self, source_file: str) -> tuple[str, ...]:
+        """Those between the scan root and the file. In an incremental run the
+        unchanged files of other languages have a path relative to the root."""
+        if source_file not in self._directories:
+            path = Path(source_file)
+            path = path.relative_to(self.root) if path.is_relative_to(self.root) else path
+            self._directories[source_file] = path.parent.parts
+        return self._directories[source_file]
+
+    def nearest(self, nids: list[str], source_file: str) -> tuple[str | None, float]:
+        """The one of several whose directory is the nearest to that of ``source_file``."""
+        here = self.directories(source_file)
+        shared = [len(os.path.commonprefix([here, self.directories(self.sources[nid])])) for nid in nids]
+        best = max(shared, default=0)
+        return (nids[shared.index(best)] if shared.count(best) == 1 else None), 0.75
+
+
+class _Design(Places):
+    """The declarations of a scan, and the scopes they can be seen from."""
+
+    def __init__(self, nodes: Iterable[dict], edges: Iterable[dict], files: Iterable[dict], root: Path) -> None:
+        super().__init__(root)
+        self.nodes: dict[str, dict] = {}
+        self.facts: dict[str, dict] = {}  # what the extractor noted besides the graph
+        for node in nodes:
+            if _kind(node):
+                self.nodes[node["id"]] = node
+                self.sources[node["id"]] = str(node.get("source_file") or "")
+                self.facts[node["id"]] = node.get("_sv") or {}
+        # Any language may be included: a C header with `define lines, say.
+        self.files: set[str] = set()
+        self.file_nodes: dict[tuple[str, ...], str] = {}  # path in the scan -> node id
+        self.named: dict[str, list[str]] = {}  # file name -> node ids
+        for node in files:
+            nid, source_file = node["id"], str(node.get("source_file") or "")
+            if _is_file_node_label(node.get("label"), source_file):
+                self.files.add(nid)
+                self.sources.setdefault(nid, source_file)
+                self.facts.setdefault(nid, node.get("_sv") or {})
+                name = Path(source_file).name
+                if self.file_nodes.setdefault((*self.directories(source_file), name), nid) == nid:
+                    self.named.setdefault(name, []).append(nid)
+        self.link(edges)
+
+    def link(self, edges: Iterable[dict]) -> None:
+        """Read the scopes off the edges."""
+        self.owner: dict[str, str] = {}
+        self.bases: dict[str, list[str]] = {}
+        self.imports: dict[str, dict[str, frozenset[str]]] = {}  # scope -> package -> names
+        self.exports: dict[str, list[str]] = {}
+        self.includes: dict[str, list[str]] = {}
+        self.included_by: dict[str, list[str]] = {}
+        self.guesses: set[str | tuple[str, str]] = set()  # classes whose base is not certain, and imports
+        for edge in edges:
+            source, target, relation = edge["source"], edge["target"], edge["relation"]
+            if source not in self.facts:
+                continue
+            if relation in ("contains", "method"):
+                self.owner.setdefault(target, source)
+            elif relation == "inherits":
+                self.bases.setdefault(source, []).append(target)
+                if edge.get("confidence") == "INFERRED":
+                    self.guesses.add(source)
+            elif relation == "imports_from" and target in self.nodes:
+                package = self.nodes[target].get("label")
+                names = self.facts[source].get("imports", {}).get(package, "*")
+                self.imports.setdefault(source, {})[target] = frozenset(names)
+                if edge.get("confidence") == "INFERRED":
+                    self.guesses.add((source, target))
+                if {package, "*"} & set(self.facts[source].get("exports", ())):
+                    self.exports.setdefault(source, []).append(target)
+            elif relation == "imports":
+                self.includes.setdefault(source, []).append(target)
+                self.included_by.setdefault(target, []).append(source)
+        # (is a package, name) -> node ids; these names are global
+        self.units: dict[tuple[bool, str], tuple[str, ...]] = {}
+        self.stubs: dict[str, str] = {}  # class that the scan does not declare -> node id
+        self.members: dict[str, dict[str, list[str]]] = {}  # scope -> name -> node ids
+        self.file_types: dict[str, list[str]] = {}  # type written directly in a file -> node ids
+        for nid, node in self.nodes.items():
+            kind, name = _kind(node), _name(node)
+            if not self.is_declared(nid):
+                self.stubs.setdefault(name, nid)
+            elif kind == "package" or kind in _UNITS:
+                key = (kind == "package", name)
+                self.units[key] = (*self.units.get(key, ()), nid)
+            elif scope := self.owner.get(nid):
+                self.members.setdefault(scope, {}).setdefault(name, []).append(nid)
+                if kind in _TYPES and scope in self.files:
+                    self.file_types.setdefault(name, []).append(nid)
+        self._texts: dict[str, tuple[dict[str, list[str]], list[str]]] = {}  # scope -> its names, what it exports
+        self._own: dict[str, _Use] = {}
+        self._lineage: dict[_Use | str, tuple[list[_Use], int]] = {}
+        self._visible: dict[tuple[str, str, frozenset[str]], _Found] = {}
+        self._followed: list[str] = []  # the typedefs that real() is looking behind
+
+    def is_declared(self, nid: str) -> bool:
+        return nid in self.nodes and bool(self.sources[nid])
+
+    # -- scopes --------------------------------------------------------------
+
+    def around(self, scope: str) -> list[str]:
+        """The next scopes outwards; around a file, those that include it."""
+        owner = self.owner.get(scope)
+        return [owner] if owner else self.included_by.get(scope, [])
+
+    def own(self, scope: str) -> _Use:
+        """``scope`` as its own text sees it, where a type parameter has only
+        its default to go by."""
+        if scope not in self._own:
+            self._own[scope] = _Use(scope, self.type_params(scope, None))
+        return self._own[scope]
+
+    def lineage(self, use: _Use) -> tuple[list[_Use], int]:
+        """A class and its bases, nearest first, and the place of the first one
+        whose own base is unknown: the length of the list if there is none."""
+        key = use if use.types else use.nid
+        if key not in self._lineage:
+            self._lineage[key] = [use], 1  # a class that inherits from its own member
+            classes, gap = [use], None
+            for place, current in enumerate(classes):
+                facts = self.facts.get(current.nid, {})
+                unknown = "has_open_base" in facts or current.nid in self.guesses
+                for base in self.bases.get(current.nid, ()):
+                    text = facts.get("bases", {}).get(self.nodes.get(base, {}).get("label"), "")
+                    real, sure = self.real(self.specialized((_Use(base),), text, partial(self.near, current)))
+                    # One that the scan does not have, or a typedef with two meanings.
+                    unknown = unknown or not sure or len(real) != 1 or not self.is_declared(real[0].nid) \
+                        or _kind(self.nodes[real[0].nid]) != "class"
+                    if len(real) == 1 and all(real[0].nid != known.nid for known in classes):
+                        classes.append(real[0])
+                if unknown and gap is None:
+                    gap = place
+            self._lineage[key] = classes, len(classes) if gap is None else gap
+        return self._lineage[key]
+
+    # -- names ---------------------------------------------------------------
+
+    def whole(self, scope: str) -> list[str]:
+        """``scope`` and the text it includes."""
+        parts = [scope]
+        for part in parts:
+            parts += [inner for inner in self.includes.get(part, ()) if inner not in parts]
+        return parts
+
+    def declared(self, name: str, scope: str, kinds: frozenset[str], is_inside: bool = False) -> tuple[str, ...]:
+        """``name`` as declared in ``scope`` or in the text it includes. A package that
+        does not declare it may offer others that of a package it exports."""
+        found: list[str] = []
+        scopes = [scope]
+        for current in scopes:
+            if current not in self._texts:
+                parts, members = self.whole(current), {}
+                for part in parts:
+                    for member, nids in self.members.get(part, {}).items():
+                        members.setdefault(member, []).extend(nids)
+                self._texts[current] = members, [package for part in parts for package in self.exports.get(part, ())]
+            members, exports = self._texts[current]
+            if name in members:
+                found += members[name]
+            elif not is_inside:
+                scopes += [package for package in exports if package not in scopes]
+        return tuple(dict.fromkeys(nid for nid in found if _kind(self.nodes[nid]) in kinds))
+
+    def member(self, name: str, kinds: frozenset[str], use: _Use, start: int = 0, is_inside: bool = False) -> _Found:
+        """``name`` in the nearest class of a lineage, from ``start`` on, that has it.
+
+        A base outside the scan may well declare the method that is called: a
+        library's classes are made for that. It hardly declares a type."""
+        classes, gap = self.lineage(use)
+        if kinds is _TYPES:
+            gap = len(classes)
+        for place, current in enumerate(classes[start:], start):
+            if name in current.types:
+                found, certain = current.types[name]()
+                return found or (_UNKNOWN,), certain
+            if nids := self.declared(name, current.nid, kinds, is_inside):
+                return tuple(_Use(nid, current.types) for nid in nids), place <= gap
+        return (), gap == len(classes)
+
+    def visible(self, name: str, scope: str, kinds: frozenset[str]) -> _Found:
+        """What the unqualified ``name`` means inside ``scope``."""
+        key = (name, scope, kinds)
+        if key not in self._visible:
+            self._visible[key] = self.search(name, [scope], kinds)
+        return self._visible[key]
+
+    def outside(self, name: str, scope: str, kinds: frozenset[str]) -> _Found:
+        """What ``name`` means around ``scope``."""
+        return self.search(name, self.around(scope), kinds)
+
+    def search(self, name: str, scopes: Iterable[str], kinds: frozenset[str]) -> _Found:
+        """``name`` in the first scope outwards that has it. Several files may
+        include the one that uses the name, and then there are several ways."""
+        found, certain, scopes = [], True, list(scopes)
+        for scope in scopes:
+            imports = self.imports.get(scope, {}).items()
+            uses, sure = self.member(name, kinds, self.own(scope), is_inside=True)
+            certain = certain and sure
+            for wanted in (name, "*"):  # `import p::name;` goes before `import p::*;`
+                for package in () if uses else [package for package, names in imports if wanted in names]:
+                    if nids := self.declared(name, package, kinds):
+                        uses += tuple(map(_Use, nids))
+                        certain = certain and (scope, package) not in self.guesses
+            if uses:
+                known = {use.nid for use in found if not use.types}
+                found.extend(use for use in uses if use.nid not in known)
+                continue
+            # A package outside the scan may have it.
+            certain = certain and all(self.is_declared(package) or not names & {name, "*"}
+                                      for package, names in imports)
+            scopes.extend(outer for outer in self.around(scope) if outer not in scopes)
+        return tuple(found), certain
+
+    def near(self, use: _Use, name: str) -> _Found:
+        """What the type ``name`` means in the head of a class or in a typedef:
+        a type parameter, or what it means around the declaration."""
+        if name in use.types:
+            return use.types[name]()
+        around = self.owner.get(use.nid, "")
+        if use.types and _kind(self.nodes.get(around)) == "class":
+            return self.inside(_Use(around, use.types), 0, name)  # another typedef, `typedef T item_t;`
+        return self.outside(name, use.nid, _TYPES)
+
+    def inside(self, use: _Use, place: int, name: str) -> _Found:
+        """What the type ``name`` means in the class at ``place`` of a lineage."""
+        found, certain = self.member(name, _TYPES, use, place)
+        return (found, certain) if found else self.visible(name, self.lineage(use)[0][place].nid, _TYPES)
+
+    # -- types ---------------------------------------------------------------
+
+    def find_type(self, text: str, lookup: _Lookup) -> _Found:
+        """The class, typedef or (``virtual bus_if``) interface that the type
+        ``text`` names, such as ``pkg::fifo#(item)::node_t``. ``pkg::`` is the
+        class or package itself."""
+        text = text.removeprefix("virtual ")
+        first, *rest = _split(text, "::")
+        name, _, arguments = first.partition("#")
+        found, certain = lookup(name)
+        if not found:
+            found = tuple(_Use(nid) for nid in self.units.get((bool(rest), name), ())
+                          if _kind(self.nodes[nid]) in ("package", "interface"))
+            certain = certain or bool(found)  # these names are global
+        if not found and name in self.file_types:
+            # Whatever includes the file that uses the name, or the one that
+            # declares it, may be outside the scan.
+            found, certain = tuple(map(_Use, self.file_types[name])), False
+        if not found and (stub := self.stubs.get(text.partition("#")[0].rpartition("::")[2])):
+            return (_Use(stub),), True  # a class of a library, known by its name only
+        # In a class with type parameters, `fifo::T` is what the user of the class makes of T.
+        found = self.specialized(found, arguments, lookup, is_own=any(rest) and not arguments)
+        for part in filter(None, rest):
+            name, _, arguments = part.partition("#")
+            found, certain = self.members_of(found, name, _TYPES, certain)
+            found = self.specialized(found, arguments, lookup)
+        return found, certain
+
+    def specialized(self, found: tuple[_Use, ...], arguments: str, lookup: _Lookup,
+                    is_own: bool = False) -> tuple[_Use, ...]:
+        """``found`` used with the type arguments ``(item)``."""
+        given = None if is_own else split_arguments(arguments[arguments.find("("):])
+        return tuple(_Use(use.nid, use.types | self.type_params(use.nid, given, lookup))
+                     if "type_params" in self.facts.get(use.nid, {}) and (given or not use.types) else use
+                     for use in found)
+
+    def type_params(self, nid: str, given: dict[str, str] | None,
+                    lookup: _Lookup | None = None) -> dict[str, Callable[[], _Found]]:
+        """What the type parameters of ``nid`` stand for: the arguments
+        ``given``, as ``lookup`` sees them, or their defaults."""
+        types: dict[str, Callable[[], _Found]] = {}
+        for place, (name, default) in enumerate(self.facts.get(nid, {}).get("type_params", {}).items()):
+            text = (given or {}).get(name) or (given or {}).get(str(place))
+            if default is not None and lookup and text:
+                types[name] = partial(self.find_type, text, lookup)
+            elif not default:
+                types[name] = lambda: ((_UNKNOWN,), True)  # `int WIDTH` is no type, and `type T` may be any
+            else:
+                # Seen from inside the class it is a guess: others may replace it.
+                types[name] = partial(self.default, default, _Use(nid, dict(types)), given is not None)
+        return types
+
+    def default(self, text: str, use: _Use, is_final: bool) -> _Found:
+        found, certain = self.find_type(text, partial(self.near, use))
+        return found, certain and is_final
+
+    def real(self, found: tuple[_Use, ...], certain: bool = True) -> _Found:
+        """``found`` with every typedef replaced by the class behind it, as in
+        ``typedef base #(int) base_t;``."""
+        classes: dict[str, _Use] = {}
+        for use in found:
+            behind = (use,) if use.nid else ()
+            if alias := self.facts.get(use.nid, {}).get("alias"):
+                # Two typedefs may name each other, or one itself: `typedef item::sub item;`
+                self._followed.append(use.nid)
+                behind, sure = self.real(*self.find_type(alias, partial(self.near, use))) \
+                    if use.nid not in self._followed[:-1] else ((), True)
+                self._followed.pop()
+                certain = certain and sure
+            for cls in behind:
+                # `holder #(item)` in one package may be `holder #(other)` in the next.
+                is_new = classes.setdefault(cls.nid, cls) is cls
+                certain = certain and (is_new or not cls.types)
+        return tuple(classes.values()), certain
+
+    def members_of(self, scopes: tuple[_Use, ...], name: str, kinds: frozenset[str], certain: bool) -> _Found:
+        scopes, certain = self.real(scopes, certain)
+        inner = [self.member(name, kinds, use) for use in scopes]
+        return tuple(use for found, _ in inner for use in found), certain and all(sure for _, sure in inner)
+
+    def pick(self, found: tuple[_Use, ...], certain: bool, source_file: str) -> tuple[str | None, float]:
+        """The declaration that a name in ``source_file`` means, and how sure that is."""
+        nids = list(dict.fromkeys(use.nid for use in found if self.is_declared(use.nid)))
+        return self.nearest(nids, source_file) if len(nids) > 1 else (nids[0] if nids else None, 1.0 if certain else 0.85)
+
+    def included(self, name: str, source_file: str) -> tuple[str | None, float]:
+        """The file that `include "inc/defs.svh"` pastes: the one beside the
+        file with that line, or one in some include directory."""
+        *wanted, base = name.replace("\\", "/").split("/")
+        path = list(self.directories(source_file))
+        for part in wanted:
+            path = path[:-1] if part == ".." else path if part == "." else [*path, part]
+        if beside := self.file_nodes.get((*path, base)):
+            return beside, 1.0
+        wanted = tuple(part for part in wanted if part not in (".", ".."))
+        others = [nid for nid in self.named.get(base, ())
+                  if self.directories(self.sources[nid])[-len(wanted):][:len(wanted)] == wanted]
+        return (others[0], 1.0) if len(others) == 1 else self.nearest(others, source_file)
+
+    def bodies(self) -> dict[str, str]:
+        """`extern task run();` in one file and `task driver::run();` in another
+        are one method: the node of the first and that of the second."""
+        found: dict[str, str] = {}
+        for nid, node in self.nodes.items():
+            if "is_prototype" in self.facts[nid]:
+                siblings = self.members.get(self.owner.get(nid, ""), {}).get(_name(node), ())
+                others = [other for other in siblings if "is_prototype" not in self.facts[other]]
+                if len(others) == 1:
+                    found[nid] = others[0]
+        return found
+
+    def meaning(self, edge: dict, end: str) -> tuple[str | None, float]:
+        """The declaration that the stub at one end of ``edge`` stands for, and
+        ``""`` for a name that is no type of this design."""
+        relation, context, source_file = edge["relation"], edge.get("context"), str(edge["source_file"])
+        name = str(self.nodes[edge[end]]["label"])
+        if relation == "imports":
+            return self.included(name, source_file)
+        if relation in ("imports_from", "instantiates"):
+            return self.pick(tuple(map(_Use, self.units.get((relation == "imports_from", name), ()))),
+                             True, source_file)
+        scope = edge["source"] if end == "target" else self.file_nodes.get(
+            (*self.directories(source_file), Path(source_file).name), "")
+        if relation in ("inherits", "implements"):
+            lookup = partial(self.near, self.own(scope))  # a class is not found through its own base
+        else:
+            lookup = partial(self.visible, scope=scope, kinds=_TYPES)
+        # The constant `name::WIDTH` is one of a class or of a package.
+        found, certain = self.find_type(f"{name}::" if context == "value" else name, lookup)
+        if found and not any(use.nid for use in found):
+            return "", 0.0  # a type parameter
+        target, score = self.pick(found, certain, source_file)
+        if target is None and context in ("generic_arg", "value") and ("::" in name or name.isupper()):
+            # `#(XLEN)`, `#(pkg::XLEN)` or `pkg::XLEN'(x)` is probably no type.
+            package = name.rpartition("::")[0]
+            target, score = self.pick(tuple(map(_Use, self.units.get((True, package), ()))), True, source_file)
+            return target or self.stubs.get(package, ""), score
+        return target, score
+
+
+def included_methods(design: _Design, edges: Iterable[dict]) -> Iterable[dict]:
+    """`class base_seq; `include "base_seq__errors.svh" endclass`: the methods in that file are those of the class."""
+    found: dict[tuple[str, str], dict] = {}
+    for edge in edges:
+        if edge["relation"] != "imports" or _kind(design.nodes.get(edge["source"])) != "class":
+            continue
+        for part in design.whole(edge["target"]):
+            for nid in chain(*design.members.get(part, {}).values()):
+                node = design.nodes[nid]
+                if node["label"].endswith("()"):
+                    node["label"] = f".{_name(node)}()"
+                    found[edge["source"], nid] = {
+                        "source": edge["source"], "target": nid, "relation": "method",
+                        "confidence": edge["confidence"], "confidence_score": edge["confidence_score"],
+                        "source_file": node["source_file"], "source_location": node["source_location"], "weight": 1.0,
+                    }
+    return found.values()
+
+
+def resolve_systemverilog(per_file: list, all_nodes: list[dict], all_edges: list[dict],
+                          file_nodes: Iterable[dict], root: Path) -> None:
+    """Bind the stubs of names that another file declares.
+    ``file_nodes`` may hold more than the file nodes of the scan."""
+    design = _Design(all_nodes, all_edges, file_nodes, root)
+    # Those of other languages may be many, and none of them leads to a stub of these.
+    references = [edge for edge in all_edges
+                  if effective_suffix(str(edge.get("source_file") or "")).lower() in SYSTEMVERILOG_SUFFIXES]
+    bound: set[str] = set()
+    # What later lookups go through comes first: files, packages, base classes.
+    for wanted in ("imports", "imports_from", "inherits", None):
+        for edge in references:
+            for end in ("source", "target") if wanted in (None, edge["relation"]) else ():
+                if edge[end] not in design.nodes or design.is_declared(edge[end]):
+                    continue
+                target, score = design.meaning(edge, end)
+                if target is None:
+                    continue
+                bound.add(edge[end])
+                edge[end] = target
+                if edge["source"] == edge["target"]:
+                    edge["target"] = ""  # `static drv first;` in class drv says nothing about the design
+                if score < 1:
+                    edge.update(confidence="INFERRED", confidence_score=score)
+        design.link(all_edges)
+    bodies = design.bodies()
+    written = set(bodies.values())
+    for edge in references:
+        if edge["target"] in written:
+            edge["target"] = ""  # it is the class that declares the method
+        for end in ("source", "target"):
+            edge[end] = bodies.get(edge[end], edge[end])
+    bound.update(bodies)
+    # Several files may bind a module to the same one. In an update the file that changed comes first.
+    all_edges[:] = sorted((edge for edge in all_edges if edge["target"]),
+                          key=lambda edge: str(edge["source_file"]) if edge.get("context") == "bind" else "")
+    bound.difference_update(end for edge in all_edges for end in (edge["source"], edge["target"]))
+    all_nodes[:] = [node for node in all_nodes if node.get("id") not in bound]
+    for stub in bound:
+        del design.nodes[stub]
+    design.link(all_edges)
+    # `typedef driver #(item) item_driver; class fast extends item_driver;`: what reads the
+    # graph looks for the members that fast inherits in driver.
+    for edge in references:
+        if edge["relation"] in ("inherits", "implements") and edge["target"]:
+            classes, certain = design.real((_Use(edge["target"]),))
+            target, score = design.pick(classes, certain, str(edge["source_file"]))
+            if target is None and len(classes) == 1:
+                target = classes[0].nid  # one of a library
+            if target not in (None, edge["target"]):
+                all_edges.append({**edge, "relation": "references", "context": "type"})
+                edge["target"] = target
+                if score < edge["confidence_score"]:
+                    edge.update(confidence="INFERRED", confidence_score=score)
+
+    all_edges.extend(included_methods(design, references))
