@@ -6442,6 +6442,11 @@ def _get_cpp_func_name(node, source: bytes) -> str | None:
         # qualified text also handles nested scopes (`A::B::bar`). Free functions
         # never have a qualified_identifier here, so their bare-name ids are
         # unchanged; only qualified definitions shift onto their owning class.
+        name = node.child_by_field_name("name")
+        if name is not None and any(child.is_missing for child in node.children):
+            # An unknown macro in front (`NODISCARD inline region_t from(int a)`) is
+            # taken for the type, and the type for a scope whose `::` is missing.
+            return _get_cpp_func_name(name, source)
         return _read_text(node, source)
     decl = node.child_by_field_name("declarator")
     if decl:

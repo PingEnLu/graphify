@@ -10609,6 +10609,49 @@ def _resolve_kotlin_import_targets(
 _C_FAMILY_HEADER_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx", ".cuh", ".inl"})
 
 
+def _c_definition_keys(source_file: str) -> tuple[str, ...]:
+    """``lib/otp.h`` -> itself, ``lib/otp`` (the source file beside it), ``/otp`` (one elsewhere)."""
+    path = source_file.replace("\\", "/")
+    beside = os.path.splitext(path)[0]
+    return (path, beside, "/" + beside.rsplit("/", 1)[-1]) if path else ()
+
+
+def _c_include_distances(
+    file_nid: str | None, includes: dict, source_files: dict[str, str]
+) -> dict[str, int]:
+    """Number of ``#include`` steps from a C file to each header, by the keys above."""
+    steps = {file_nid: 0}
+    distances: dict[str, int] = {}
+    queue = [file_nid]
+    for current in queue:
+        for header in includes.get(current, ()):
+            if header not in steps:
+                steps[header] = steps[current] + 1
+                queue.append(header)
+                for key in _c_definition_keys(source_files.get(header, "")):
+                    distances.setdefault(key, steps[header])
+    return distances
+
+
+def _included_c_definitions(
+    candidates: list[str], source_files: dict[str, str], distances: dict[str, int]
+) -> list[str]:
+    """Those of several C functions with one name that the nearest include leads to.
+
+    A header has the function itself (``static inline``), or it declares what the
+    source file of the same name has: after ``#include "otp.h"``, ``otp_read()`` is
+    the one in ``otp.c`` and not the one in ``mock_otp.c``."""
+    keys = {c: _c_definition_keys(source_files.get(c, "")) for c in candidates}
+    for kinds in (slice(0, 2), slice(2, 3)):  # by path, else by the name of the file alone
+        found = {
+            c: min(distances[key] for key in keys[c][kinds] if key in distances)
+            for c in candidates if any(key in distances for key in keys[c][kinds])
+        }
+        if found:
+            return [c for c, steps in found.items() if steps == min(found.values())]
+    return []
+
+
 def _resolve_c_include_edges(
     edges: list[dict],
     resolution_nodes: list[dict],
@@ -15994,6 +16037,8 @@ def extract(
     # of these files with no import evidence is gated below (#1659).
     _JS_TS_CALL_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
     _go_module_cache: dict[Path, str | None] = {}
+    _c_includes: dict[str, set[str]] | None = None
+    _c_distances: dict[str | None, dict[str, int]] = {}  # caller file -> _c_include_distances()
     # Enum members (`case_of`) and fields/properties (`defines`) are never what a
     _attach_cpp_out_of_line_methods(
         all_nodes, all_edges, all_raw_calls,
@@ -16400,6 +16445,22 @@ def extract(
                     c for c in candidates
                     if (cf := nid_to_file_nid.get(c)) is not None and cf in imported_modules
                 ]
+                if caller_family == "native" and not module_matches:
+                    # An `#include` is an `imports` edge, and it brings along what the
+                    # header includes. A struct or a field is not what a call means.
+                    if _c_includes is None:
+                        _c_includes = {}
+                        for e in all_edges + list(resolution_context_edges or []):
+                            if e.get("relation") == "imports":
+                                _c_includes.setdefault(e["source"], set()).add(e["target"])
+                    if caller_file_nid not in _c_distances:
+                        _c_distances[caller_file_nid] = _c_include_distances(
+                            caller_file_nid, _c_includes, nid_to_source_file
+                        )
+                    module_matches = _included_c_definitions(
+                        [c for c in candidates if nid_to_label.get(c, "").endswith("()")] or candidates,
+                        nid_to_source_file, _c_distances[caller_file_nid],
+                    )
                 if len(module_matches) == 1:
                     tgt = module_matches[0]
                     # Module-level import evidence only proves the caller pulled in
