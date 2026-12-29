@@ -40,6 +40,7 @@ from .pascal_resolution import resolve_pascal_inherited_calls
 from .pascal_singleton_resolution import resolve_pascal_singleton_calls
 from .systemverilog_resolution import SYSTEMVERILOG_SUFFIXES, resolve_systemverilog
 from .uvm_resolution import resolve_uvm
+from .dpi_resolution import resolve_dpi
 from .cpp_resolution import CppTypeLookup
 from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_mentions
 
@@ -15928,6 +15929,12 @@ def extract(
                 logging.getLogger(__name__).warning("UVM resolution failed, skipping: %s", exc)
         for node in all_nodes:
             node.pop("_sv", None)
+    # Either side of the DPI may be the one that changed.
+    try:
+        resolve_dpi(per_file, resolution_nodes, all_edges, root)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("DPI resolution failed, skipping: %s", exc)
 
     # Build evidence index from import edges so cross-file calls backed by an
     # explicit import statement can be promoted from INFERRED to EXTRACTED.

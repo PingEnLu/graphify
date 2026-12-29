@@ -5867,11 +5867,15 @@ def dispatch_command(cmd: str) -> None:
                                     "min_arity",
                                     "variadic",
                                     "signature",
+                                    "dpi_import",
+                                    "dpi_export",
                                 )
                                 if key in _metadata
                             }
                             if _fwd_metadata:
                                 _ctx_node["metadata"] = _fwd_metadata
+                            if "dpi_import" in _fwd_metadata:
+                                _ctx_node["source_location"] = _node.get("source_location")
                         _ctx_nodes.append(_ctx_node)
                     # Import edges come too: a TS field inherited from an unchanged file
                     # is typed by that file's imports, as in a full build.
