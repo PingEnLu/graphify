@@ -214,13 +214,14 @@ def _parse_name(name: str) -> tuple[str | None, str]:
     return None, name
 
 
-def resolve(graph: TerseGraph, name: str) -> list[dict]:
+def resolve(graph: TerseGraph, name: str, owned_by: tuple[str, ...] = ("method",)) -> list[dict]:
     """Every definition node matching ``name``.
 
     Matching strips a trailing ``()``; supports ``Class.method`` (the label's
     dotted tail must match) and ``FILE:NAME`` (the node's source file basename or
     stem must match ``FILE``). A bare name matches on the final dotted component
     so ``resolve`` finds both ``resolve()`` and ``Foo.resolve()``.
+    ``Class::method`` reads as ``Class.method`` unless a label has the colons.
     """
     file_filter, sym = _parse_name(name)
     sym = _symbol_of_label(sym)
@@ -235,13 +236,26 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
 
     # Class membership for `Class.method` disambiguation. In many languages
     # (notably Python) the method node's label drops the class ("".resolve()""),
-    # so the class is only recoverable from the `method` edge class->member.
-    class_of: dict[str, str] = {}
+    # so the class is only recoverable from the edge class->member, and so is the
+    # one around it in `Outer.Inner.method`.
+    owners: dict[str, list[str]] = {}
     if sym_has_dot:
         for e in graph.links:
-            if e.get("relation") == "method":
-                cls = graph.nodes.get(graph.edge_src(e), {})
-                class_of[graph.edge_tgt(e)] = _symbol_of_label(cls.get("label") or "")
+            if e.get("relation") in owned_by:
+                owners.setdefault(graph.edge_tgt(e), []).append(graph.edge_src(e))
+
+    def is_member(nid: str, scope: str) -> bool:
+        outer, _, inner = scope.rpartition(".")
+        for owner in owners.get(nid, ()):
+            node = graph.nodes.get(owner, {})
+            cls = _symbol_of_label(node.get("label") or "")
+            # `c.start` is not `start()` of `device.c`: a file counts under its whole name.
+            is_file = cls == _basename(str(node.get("source_file") or ""))
+            if node.get("file_type") != "document" and (  # a heading
+                    cls == scope or cls.endswith("." + scope) and not is_file
+                    or outer and cls == inner and is_member(owner, outer)):
+                return True
+        return False
 
     matches: list[dict] = []
     for node in graph.nodes.values():
@@ -257,13 +271,8 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
             # Label carries the class (TS/Java style), or the class is recovered
             # from the method edge (Python style, label is ".method").
             label_ok = node_sym == sym or node_sym.endswith("." + sym)
-            edge_cls = class_of.get(str(node.get("id")), "")
-            edge_ok = (
-                _simple(node_sym) == sym_simple
-                and edge_cls
-                and (edge_cls == class_part or edge_cls.endswith("." + class_part))
-            )
-            ok = label_ok or edge_ok
+            ok = label_ok or (_simple(node_sym) == sym_simple
+                              and is_member(str(node.get("id")), class_part))
         else:
             ok = node_sym == sym or _simple(node_sym) == sym_simple
         if not ok:
@@ -274,6 +283,12 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
             if bn not in file_filter_norm and bn.rsplit(".", 1)[0] not in file_filter_norm:
                 continue
         matches.append(node)
+
+    if not matches and sym_has_dot and owned_by == ("method",):
+        # A field, a nested class, a method of one: only if no class has such a method.
+        return resolve(graph, name, ("method", "contains", "defines", "case_of"))
+    if not matches and "::" in name:
+        return resolve(graph, ".".join(name.rsplit("::", 1)))
 
     # Collapse exact duplicate (id) nodes and give a byte-stable order.
     seen: set[str] = set()
@@ -541,8 +556,7 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     # rg cross-check over the target's language (non-optional: the graph
     # under-reports callers). Exclude the call sites the graph already has and the
     # definition lines themselves; whatever remains is a graph miss.
-    sym = _symbol_of_label(_parse_name(name)[1])
-    sym_simple = _simple(sym)
+    sym_simple = _simple(_symbol_of_label(_parse_name(name)[1]).replace("::", "."))
     target_sf = str(node.get("source_file") or "")
     ext = PurePosixPath(target_sf.replace("\\", "/")).suffix
     glob = _EXT_TO_GLOB.get(ext)

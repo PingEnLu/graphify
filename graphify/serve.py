@@ -2289,8 +2289,9 @@ def _symbol_name(d: dict) -> str:
 
 
 def _split_qualified_member(label: str) -> tuple[list[str], str] | None:
-    """`(owner chain, member)` of a `Type.Member` query, folded, or None for another form."""
-    qualified = _QUALIFIED_MEMBER_RE.match(label.strip())
+    """`(owner chain, member)` of a `Type.Member` or `Type::member` query, folded,
+    or None for another form."""
+    qualified = _QUALIFIED_MEMBER_RE.match(label.strip().replace("::", "."))
     if not qualified:
         return None
     owners = [_strip_diacritics(p).lower() for p in qualified.group(1).split(".")]
@@ -2394,7 +2395,13 @@ def _resolve_qualified_member(G: nx.Graph, label: str) -> list[str]:
     if not split or _names_source_file(G, label):
         return []
     qualifiers, member = split
-    return _members_named(G, _qualified_member_owners(G, qualifiers), member)
+    owners = _qualified_member_owners(G, qualifiers)
+    if "::" in label:
+        # `config::load` in Rust is a function of the module `config`, not `Config.load()`.
+        written = label.strip().replace("::", ".").split(".")[-2]
+        owners = [nid for nid in owners
+                  if str(G.nodes[nid].get("label") or "").removesuffix("()").rpartition(".")[2] == written]
+    return _members_named(G, owners, member)
 
 
 def _no_member_match_message(G: nx.Graph, label: str) -> str | None:
