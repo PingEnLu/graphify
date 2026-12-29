@@ -973,6 +973,7 @@ def _run_cli() -> None:
         print("  tests NAME              test files that exercise NAME")
         print("  outline FILE            the file's symbols with line numbers")
         print("    NAME accepts Class.method or FILE:NAME to disambiguate; all take --graph <path>")
+        print("    or a SystemVerilog instance as simulator logs name it: uvm_test_top.env.agent")
         print("  god-nodes               list the most connected nodes (architectural hubs)")
         print("    --top N                 how many to show (default 10)")
         print("    --graph <path>          path to graph.json (default graphify-out/graph.json)")

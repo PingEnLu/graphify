@@ -1522,7 +1522,7 @@ def _is_get_section_tool_line(line: str) -> bool:
 # allowed by _is_sanctioned_monolith_diff.
 _TERSE_ROUTING_BLOCK_LINES = frozenset({
     "For a precise structural lookup, use the terse commands — each prints a few `file:line` lines (tens of tokens), like rg:",
-    "- `graphify def NAME` — where NAME is defined (`Class.method` or `FILE:NAME` picks one of several)",
+    "- `graphify def NAME` — where NAME is defined (`Class.method` or `FILE:NAME` picks one of several; also takes the name of an instance, `u_fifo` or `tb.dut.u_fifo`)",
     "- `graphify callers NAME` / `graphify callees NAME` — call sites into / out of NAME",
     '- `graphify callers NAME --depth 3` — callers of callers, indented per hop ("what reaches X", "what breaks if X changes")',
     "- `graphify chain FROM TO` — the call path from FROM down to TO, one hop per line with file:line",

@@ -3371,8 +3371,8 @@ def dispatch_command(cmd: str) -> None:
             return
         from graphify.build import member_label
         from graphify.serve import (
-            _confidence_tag, _instances_suffix, _is_ambiguity_refusal, _resolve_single_node, _type_and_kind,
-            placeholder_note,
+            _base_classes, _confidence_tag, _derived_classes, _instances_suffix, _is_ambiguity_refusal,
+            _resolve_single_node, _type_and_kind, placeholder_note,
         )
 
         label = sys.argv[2]
@@ -3397,6 +3397,10 @@ def dispatch_command(cmd: str) -> None:
             f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip()
         )
         print(f"  Type:      {_type_and_kind(d)}")
+        if bases := _base_classes(G, nid):
+            print(f"  Extends:   {bases}")
+        if derived := _derived_classes(G, nid, None if show_all else 20, " (--all lists them)"):
+            print(f"  Derived:   {derived}")
         if d.get("warning"):
             print(f"  warning: {d['warning']}")
         print(f"  Community: {d.get('community_name') or d.get('community', '')}")

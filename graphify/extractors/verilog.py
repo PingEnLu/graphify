@@ -404,6 +404,7 @@ class _SvFile:
             "dpi_import_export": self.visit_dpi,
             "subroutine_call": self.visit_call,
             "array_manipulation_call": self.visit_array_method,
+            "randomize_call": self.visit_randomize,
             **dict.fromkeys(("sequence_instance", "property_instance"), self.visit_assertion_use),
             "sequence_expr": self.visit_sequence,
             "text_macro_usage": self.visit_macro,
@@ -711,6 +712,8 @@ class _SvFile:
         if inner.type_params:
             self.by_id[nid]["metadata"]["is_generic"] = True  # nothing creates it by its name
         is_interface = any(n.type == "interface" for n in header)
+        if is_interface:
+            self.facts(nid)["is_interface"] = True
         for previous, base in zip(header, header[1:]):
             if base.type == ";":
                 break
@@ -1057,6 +1060,14 @@ class _SvFile:
             elif array:
                 self.calls.append((call, [*array[:-1], array[-1] + "[]" + first[len(name):], *fields], where))
 
+    def visit_randomize(self, node: Node, scope: _Scope) -> None:
+        """In ``req.randomize() with { len < cfg.max(); }`` a name may be a field of ``req``.
+        So it may in ```uvm_do_with(req, {len < cfg.max();})``."""
+        before = len(self.calls)
+        self.visit_children(node, scope)
+        for call, *_ in self.calls[before:]:
+            call["sv_is_guess"] = True
+
     def add_named_call(self, node: Node, scope: _Scope) -> None:
         *receiver, name = self.parts(node) or [""]
         if package := _ident(_child(_child(node, "package_scope"), *_SV_IDENTIFIERS), self.source):
@@ -1098,7 +1109,7 @@ class _SvFile:
         elif not name.startswith("uvm_"):
             self.add_call(node, "macro", name, scope)
         if "_callbacks" not in name:  # `pre_send(1)` there is a method of the callback
-            self.visit_children(node, scope)
+            (self.visit_randomize if "with" in name.lower() else self.visit_children)(node, scope)
 
     def visit_assignment(self, node: Node, scope: _Scope) -> None:
         """``ap = monitor.ap;`` hands a port on, much as ``monitor.ap.connect(ap);`` does."""

@@ -267,9 +267,11 @@ _CONFIDENCE_RANK: dict[str, int] = {"EXTRACTED": 3, "INFERRED": 2, "AMBIGUOUS": 
 # folded into the winner's `also_seen` list instead of being discarded (#4881).
 # `instance` is the name an `instantiates` edge gives its target: a module may
 # hold ten of another, each with a name of its own. `argument_of` is the task that
-# a call hands the target to.
+# a call hands the target to, `receiver` the class of the object that a call runs an
+# inherited method of.
 _EVIDENCE_KEYS: tuple[str, ...] = (
     "confidence", "confidence_score", "source_file", "source_location", "instance", "argument_of",
+    "receiver",
 )
 
 
@@ -304,6 +306,7 @@ def _evidence_sort_key(ev: dict) -> tuple:
         str(ev.get("source_location", "")),
         str(ev.get("instance", "")),
         str(ev.get("argument_of", "")),
+        str(ev.get("receiver", "")),
     )
 
 

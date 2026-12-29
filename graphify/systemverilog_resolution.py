@@ -54,6 +54,7 @@ class _Use:
 
     nid: str
     types: dict[str, Callable[[], "_Found"]] = field(default_factory=dict)
+    receiver: str = ""  # for a member: the class that inherits it, if that is certain
 
 
 # What a lookup found: the declarations, and whether that is certain. It is not
@@ -243,9 +244,10 @@ class _Design(Places):
             self._lineage[key] = [use], 1  # a class that inherits from its own member
             classes, gap = [use], None
             for place, current in enumerate(classes):
-                facts = self.facts.get(current.nid, {})
-                unknown = "has_open_base" in facts or current.nid in self.guesses
-                for base in self.bases.get(current.nid, ()):
+                facts, bases = self.facts.get(current.nid, {}), self.bases.get(current.nid, ())
+                # More than one: the `ifdef and the `else variant of its header.
+                unknown = "has_open_base" in facts or current.nid in self.guesses or len(set(bases)) > 1
+                for base in bases:
                     text = facts.get("bases", {}).get(self.nodes.get(base, {}).get("label"), "")
                     real, sure = self.real(self.specialized((_Use(base),), text, partial(self.near, current)))
                     # One that the scan does not have, or a typedef with two meanings.
@@ -299,7 +301,8 @@ class _Design(Places):
                 found, certain = current.types[name]()
                 return found or (_UNKNOWN,), certain
             if nids := self.declared(name, current.nid, kinds, is_inside):
-                return tuple(_Use(nid, current.types) for nid in nids), place <= gap
+                receiver = use.nid if 0 < place <= gap else ""
+                return tuple(_Use(nid, current.types, receiver) for nid in nids), place <= gap
             if name in self.facts.get(current.nid, {}).get("macro_methods", ()):
                 return (_UNKNOWN,), place <= gap
         return (), gap == len(classes)
@@ -329,8 +332,8 @@ class _Design(Places):
                         uses += tuple(map(_Use, nids))
                         certain = certain and (scope, package) not in self.guesses
             if uses:
-                known = {use.nid for use in found if not use.types}
-                found.extend(use for use in uses if use.nid not in known)
+                known = {(use.nid, use.receiver) for use in found if not use.types}
+                found.extend(use for use in uses if (use.nid, use.receiver) not in known)
                 continue
             # A package outside the scan may have it.
             certain = certain and all(self.is_declared(package) or not names & {name, "*"}
@@ -448,7 +451,20 @@ class _Design(Places):
     def members_of(self, scopes: tuple[_Use, ...], name: str, kinds: frozenset[str], certain: bool) -> _Found:
         scopes, certain = self.real(scopes, certain)
         inner = [self.member(name, kinds, use) for use in scopes]
-        return tuple(use for found, _ in inner for use in found), certain and all(sure for _, sure in inner)
+        return tuple(use if certain else _Use(use.nid, use.types) for found, _ in inner for use in found), \
+            certain and all(sure for _, sure in inner)
+
+    def received(self, found: tuple[_Use, ...]) -> dict[str, str]:
+        """What the edge of a call says of the object, if its class inherits the method:
+        `drop.start()` runs what drop_seq has from base_seq, and never the body() that
+        another class derived from base_seq has. That is no rule for an interface class:
+        what implements it may have the method from a base class that does not. Nor for
+        randomize(): it runs the hooks of all `rand` objects in the object as well."""
+        methods = {(use.nid, use.receiver) for use in found}
+        method, receiver = methods.pop() if len(methods) == 1 else ("", "")
+        if not receiver or "is_interface" in self.facts[receiver] or _name(self.nodes[method]) in RANDOMIZE_HOOKS:
+            return {}
+        return {"receiver": _name(self.nodes[receiver])}
 
     def pick(self, found: tuple[_Use, ...], certain: bool, source_file: str) -> tuple[str | None, float]:
         """The declaration that a name in ``source_file`` means, and how sure that is."""
@@ -601,6 +617,12 @@ class _Design(Places):
         return target, score
 
 
+def only_if_same(edge: dict, received: dict[str, str]) -> None:
+    """`first.run(); second.run();` on one line: the edge can tell of one object only."""
+    if edge.get("receiver") != received.get("receiver"):
+        edge.pop("receiver", None)
+
+
 def included_methods(design: _Design, edges: Iterable[dict]) -> Iterable[dict]:
     """`class base_seq; `include "base_seq__errors.svh" endclass`: the methods in that file are those of the class."""
     found: dict[tuple[str, str], dict] = {}
@@ -678,8 +700,7 @@ def resolve_systemverilog(per_file: list, all_nodes: list[dict], all_edges: list
     all_edges.extend(included_methods(design, references))
 
     # One edge per call site: the build folds repeats into `also_seen`.
-    sites: set[tuple[str, ...]] = set()
-    calls: list[dict] = []
+    calls: dict[tuple[str, ...], dict] = {}
     ordinary: set[tuple[str, str]] = set()
     for result in per_file:
         for call in result.get("raw_calls") or ():
@@ -693,21 +714,22 @@ def resolve_systemverilog(per_file: list, all_nodes: list[dict], all_edges: list
                     target = design.runs(target, call["caller_nid"])
                 if call["sv_call"] != "super" or call.get("sv_fields"):  # `super.cfg.load()` is a call on cfg
                     ordinary.add((call["caller_nid"], target))
+                received = design.received(found) if relation == "calls" and "sv_is_guess" not in call else {}
                 site = (call["caller_nid"], target, relation, call["source_file"], call["source_location"])
-                if site in sites:
+                if site in calls:
+                    only_if_same(calls[site], received)
                     continue
-                sites.add(site)
-                calls.append({
+                calls[site] = {
                     "source": call["caller_nid"], "target": target, "relation": relation,
                     "context": "call" if relation == "calls" else "type",
                     "confidence": "EXTRACTED" if score == 1 else "INFERRED", "confidence_score": score,
                     "source_file": call["source_file"], "source_location": call["source_location"],
-                    "weight": 1.0,
-                })
+                    "weight": 1.0, **received,
+                }
     # `super.f()` never runs an override of f. The build keeps one context for a
     # pair of nodes, so this has to hold for all the calls between them.
-    for edge in calls:
+    for edge in calls.values():
         if (edge["source"], edge["target"]) not in ordinary:
             edge["context"] = "super_call"
-    all_edges.extend(calls)
+    all_edges.extend(calls.values())
     return design

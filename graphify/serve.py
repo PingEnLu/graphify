@@ -22,6 +22,7 @@ from graphify.build import (
     _CONFIDENCE_RANK, _GENERIC_RELATIONS, edge_datas, edge_evidence, edge_instances, has_parallel_links, member_label)
 from graphify.paths import default_graph_json as _default_graph_json, _is_test_path
 from graphify.instance_path import resolve_instance_path
+from graphify.systemverilog_resolution import SYSTEMVERILOG_SUFFIXES
 
 try:
     with warnings.catch_warnings():
@@ -2358,8 +2359,21 @@ def _named_nodes(G: nx.Graph, name: str) -> list[str]:
 
 
 def _membership_neighbors(G: nx.Graph, nid: str, *, members: bool) -> list[str]:
-    """The members of *nid* (``members=True``) or the nodes that own it."""
-    return _linked_nodes(G, nid, _TYPE_MEMBER_RELATIONS, targets=members)
+    """The members of *nid* (``members=True``) or the nodes that own it.
+
+    A SystemVerilog package also has what the files declare that it includes.
+    """
+    def is_hdl(node: str) -> bool:
+        return Path(str(G.nodes[node].get("source_file") or "")).suffix.lower() in SYSTEMVERILOG_SUFFIXES
+
+    around = [nid] if members else _linked_nodes(G, nid, _TYPE_MEMBER_RELATIONS, targets=False)
+    for scope in around if is_hdl(nid) else ():
+        around += [other for other in _linked_nodes(G, scope, frozenset({"imports"}), targets=members)
+                   if is_hdl(other) and other not in around]
+    if not members:
+        return around
+    return list(dict.fromkeys(
+        member for scope in around for member in _linked_nodes(G, scope, _TYPE_MEMBER_RELATIONS, targets=True)))
 
 
 def _linked_nodes(G: nx.Graph, nid: str, relations: frozenset[str], *, targets: bool) -> list[str]:
@@ -2458,6 +2472,10 @@ def _resolve_qualified_member(G: nx.Graph, label: str) -> list[str]:
         written = label.strip().replace("::", ".").split(".")[-2]
         types = [nid for nid in types
                  if str(G.nodes[nid].get("label") or "").removesuffix("()").rpartition(".")[2] == written]
+    return _own_or_inherited(G, types, member)
+
+
+def _own_or_inherited(G: nx.Graph, types: list[str], member: str) -> list[str]:
     if own := _members_named(G, types, member):
         return own
     bases = [base for nid in types for base in nearest_declaring(
@@ -2633,8 +2651,15 @@ def _find_node_tiers(
     # are refused with their candidates rather than one of them guessed.
     if not (source_exact or exact):
         members = _resolve_qualified_member(G, label)
-        if not members and not _names_source_file(G, label):
-            members = _instances_called(G, label)
+        path, _, member = label.strip().removesuffix("()").rpartition(".")
+        owner = path.rpartition(".")[2]
+        # `CTRL.write` need not be a member of the class `ctrl`.
+        is_guess = not members or owner and not any(
+            _is_spelled(G, nid, owner) for nid in _named_nodes(G, _strip_diacritics(owner).lower()))
+        if is_guess and not _names_source_file(G, label):
+            # `uvm_test_top.env.driver`, or `uvm_test_top.env.driver.run_phase`
+            members = _instances_called(G, label) or _own_or_inherited(
+                G, _instances_called(G, path), _strip_diacritics(member).lower()) or members
         if members:
             return [], members, [], []
 
@@ -3486,6 +3511,35 @@ def _type_and_kind(d: dict) -> str:
     return sanitize_label(f"{file_type} ({kind})" if kind and kind != file_type else file_type)
 
 
+def _base_classes(G, nid) -> str:
+    """``agt -> uvm_agent -> uvm_component``: what a SystemVerilog class derives from,
+    if that is more than the one class that its connections show."""
+    metadata = G.nodes[nid].get("metadata")
+    found = [nid] if isinstance(metadata, dict) and metadata.get("language") == "systemverilog" else []
+    for cls in found:
+        bases = [v if u == cls else u for u, v, d in (*G.out_edges(cls, data=True), *G.in_edges(cls, data=True))
+                 if d.get("relation") == "inherits" and d.get("_src", u) == cls]
+        if len(bases) == 1 and bases[0] not in found:
+            found += bases
+    return " -> ".join(sanitize_label(member_label(G, cls)) for cls in found[1:] if len(found) > 2)
+
+
+def _derived_classes(G, nid, limit: "int | None" = 20, hint: str = "") -> str:
+    """``smoke_test, long_test, and 9 more``: which SystemVerilog classes derive from this
+    one, directly or through others, the nearest first."""
+    metadata = G.nodes[nid].get("metadata")
+    found = [nid] if isinstance(metadata, dict) and metadata.get("language") == "systemverilog" else []
+    seen = set(found)
+    for cls in found:
+        near = {v if u == cls else u for u, v, d in (*G.in_edges(cls, data=True), *G.out_edges(cls, data=True))
+                if d.get("relation") in ("inherits", "implements") and d.get("_src", u) != cls} - seen
+        seen |= near
+        found += sorted(near, key=lambda n: (member_label(G, n), n))
+    names = [sanitize_label(member_label(G, cls)) for cls in found[1:]]
+    left = len(names) - limit if limit else 0
+    return ", ".join([*names[:limit], f"and {left} more{hint}"] if left > 0 else names)
+
+
 def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
     """One output line per relationship incident to ``nid``.
 
@@ -3961,6 +4015,8 @@ def _build_server(graph_path: str):
             *(["  Section: get_section returns this Markdown section's text"]
               if _is_section_node(d) else []),
             f"  Type: {_type_and_kind(d)}",
+            *([f"  Extends: {bases}"] if (bases := _base_classes(G, nid)) else []),
+            *([f"  Derived: {derived}"] if (derived := _derived_classes(G, nid)) else []),
             f"  Community: {sanitize_label(str(d.get('community_name') or d.get('community', '')))}",
             f"  Degree: {G.degree(nid)}",
             *attrs_line,

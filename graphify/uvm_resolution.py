@@ -58,6 +58,7 @@ from graphify.systemverilog_resolution import (
     _split,
     _Use,
     RANDOMIZE_HOOKS,
+    only_if_same,
     split_arguments,
 )
 
@@ -517,10 +518,12 @@ class _Testbench:
         found, certain = self.design.real(found, certain)
         asked = found[0].nid if len(found) == 1 else None
         for name in steps:
-            target, score = self.design.pick(*self.run(found, name, certain), body.source_file)
+            methods, sure = self.run(found, name, certain)
+            target, score = self.design.pick(methods, sure, body.source_file)
             # An object of a derived class runs what that class has.
             score = min(0.85 if any((use.nid, name) in self.varied for use in found) else 0.95, score)
-            yield _Link(body.user, "calls", target, score, {"context": "call"}, asked, name)
+            extra = {"context": "call", **self.design.received(methods)}
+            yield _Link(body.user, "calls", target, score, extra, asked, name)
         if asked and self.design.is_declared(asked) and not self.is_library(asked) \
                 and not self.design.declared("body", asked, _METHODS, True) \
                 and (self.is_sequence(asked) or not is_macro):
@@ -573,8 +576,10 @@ class _Testbench:
         found, certain = self.type_named(call, arguments.get("1", ""), body)
         method = str(len(arguments) - (2 if call["callee"].endswith("_exit_on") else 1))
         name = arguments.get(method, "").partition("(")[0]
-        target, score = self.design.pick(*self.design.members_of(found, name, _METHODS, certain), body.source_file)
-        yield _Link(body.user, "calls", target, min(0.85, score), {"context": "call"})
+        methods, certain = self.design.members_of(found, name, _METHODS, certain)
+        target, score = self.design.pick(methods, certain, body.source_file)
+        extra = {"context": "call", **self.design.received(methods)}
+        yield _Link(body.user, "calls", target, min(0.85, score), extra)
 
     def written_out(self, call: dict, body: _Body) -> tuple[str, _Lookup]:
         """``uvm_config_db#(virtual bus_if)`` for ``typedef uvm_config_db#(virtual bus_if) bus_db; bus_db::set(...)``,
@@ -670,7 +675,7 @@ class _Testbench:
             if first not in inner and first.source != first.target:
                 yield from ((first, last) for last in way if not behind[last])
 
-    def subscribers(self, call: dict, body: _Body) -> Iterator[str]:
+    def subscribers(self, call: dict, body: _Body) -> Iterator[_Use]:
         """The methods that the write() to an analysis port ends in."""
         for link in self.onwards(*self.holder(call, body)[:2]):
             kind = self.design.field_type(_plain(link.provider), _Use(link.target))[0].partition("#")[0]
@@ -681,7 +686,7 @@ class _Testbench:
                 name = "write"  # of a uvm_subscriber
             else:
                 continue
-            yield from (use.nid for use in self.design.member(name, _METHODS, _Use(link.target))[0][:1])
+            yield from self.design.members_of((_Use(link.target),), name, _METHODS, link.score == 1)[0][:1]
 
 
 def resolve_uvm(design: _Design, per_file: list, all_nodes: list[dict], all_edges: list[dict]) -> None:
@@ -701,9 +706,10 @@ def resolve_uvm(design: _Design, per_file: list, all_nodes: list[dict], all_edge
     patterns: list[tuple[_Link, dict]] = []  # where names of config_db entries are made at run time
     # An object that a class creates by itself is a call that is known already.
     made = {nid: design.class_around(nid) for nid, node in design.nodes.items() if _kind(node) == "constructor"}
-    seen: set[tuple] = {(edge["source"], "calls", made.get(edge["target"]) or edge["target"], "None",
-                         edge["source_file"], edge["source_location"])
-                        for edge in all_edges if edge["relation"] == "calls"}
+    seen: dict[tuple, dict] = {
+        (edge["source"], "calls", made.get(edge["target"]) or edge["target"], "None",
+         edge["source_file"], edge["source_location"]): edge
+        for edge in all_edges if edge["relation"] == "calls"}
 
     def add(link: _Link, site: dict) -> None:
         if link.asked:
@@ -714,18 +720,21 @@ def resolve_uvm(design: _Design, per_file: list, all_nodes: list[dict], all_edge
             sites = replaced.setdefault(link.target, {}).setdefault((link.replacement, link.name), {})
             user = design.class_around(link.source) or ""
             sites[user] = min(site, sites.get(user, site), key=in_order)
-        if link.source == link.target or (*link.key, *site.values()) in seen:
+        if link.source == link.target:
             return
-        seen.add((*link.key, *site.values()))
+        if (*link.key, *site.values()) in seen:
+            only_if_same(seen[*link.key, *site.values()], link.extra)
+            return
         # One that is put together from strings may be any name.
         if link.target in testbench.settings and _is_numbered(link.name):
             patterns.append((link, site))
         target = design.runs(link.target, link.source) if link.extra.get("context") == "call" else link.target
-        edges.append({
+        seen[*link.key, *site.values()] = edge = {
             "source": link.source, "target": target, "relation": link.relation,
             "confidence": "EXTRACTED" if link.score == 1 else "INFERRED", "confidence_score": link.score,
             "weight": 1.0, **site, **link.extra,
-        })
+        }
+        edges.append(edge)
 
     def place(item: dict) -> dict[str, str]:
         return {"source_file": str(item["source_file"]), "source_location": str(item["source_location"])}
@@ -738,10 +747,13 @@ def resolve_uvm(design: _Design, per_file: list, all_nodes: list[dict], all_edge
         if name and link.name and "%" not in name + link.name and not fnmatchcase(link.name, name):
             return
         target: str | None = replacement
+        extra = link.extra
         if link.method:
-            target, _ = design.pick(*testbench.run((_Use(replacement),), link.method), "")
+            methods, sure = testbench.run((_Use(replacement),), link.method)
+            target, _ = design.pick(methods, sure, "")
+            extra = {"context": "call"}
         if target != link.target:
-            add(_Link(source, link.relation, target, 0.75, link.extra), site)
+            add(_Link(source, link.relation, target, 0.75, extra), site)
 
     writes = []
     for call in calls:
@@ -767,8 +779,9 @@ def resolve_uvm(design: _Design, per_file: list, all_nodes: list[dict], all_edge
         for other in testbench.spelled_out(link):
             add(other, site)
     for call, body in writes:
-        for target in testbench.subscribers(call, body):
-            add(_Link(body.caller, "calls", target, 0.85, {"context": "port"}), body.site)
+        for use in testbench.subscribers(call, body):
+            extra = {"context": "port", **design.received((use,))}
+            add(_Link(body.caller, "calls", use.nid, 0.85, extra), body.site)
     # The library calls every test so, though its class is often named on the command line only.
     holders = {"uvm_test_top", *(str(edge["instance"]) for edge in edges if "instance" in edge)}
     for original in replaced:

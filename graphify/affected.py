@@ -8,7 +8,7 @@ import unicodedata
 
 import networkx as nx
 
-from graphify.build import edge_lines, member_label
+from graphify.build import edge_evidence, edge_lines, member_label
 from graphify.paths import is_constructor, is_definition
 
 
@@ -53,12 +53,22 @@ DEFAULT_AFFECTED_RELATIONS = (
     # none of the parents that contain the module.
     "instantiates",
     "requires",
+    # `overrides` — a UVM test that has the factory build another class instead.
+    "overrides",
+    # `connects_to` — the ports of a UVM testbench, see `_is_sent`.
+    "connects_to",
 )
 
 
 # Edges from a type to the types it derives from. A method declared again in a
 # subtype overrides the supertype's same-named member.
 _SUPERTYPE_RELATIONS = frozenset({"inherits", "extends", "implements"})
+
+
+def _is_sent(data: dict) -> bool:
+    """Whether the target of an edge depends on its source: what a UVM port sends
+    goes to the component that it is connected to, unless that is asked for it."""
+    return data.get("relation") == "connects_to" and data.get("context") != "pull"
 
 
 @dataclass(frozen=True)
@@ -334,15 +344,45 @@ def _classes_of(graph: nx.DiGraph, member: str) -> list[str]:
     return [str(s) for s, _t, d in graph.in_edges(member, data=True) if d.get("relation") == "method"]
 
 
+def class_names(graph: nx.DiGraph, member: str, supertype_cache: dict[str, list[str]]) -> frozenset[str]:
+    """The names of a method's class and of all the types that it derives from: an object
+    that runs the method is called by a handle of one of these. No names if a base is only
+    inferred: `class retry #(type T = base) extends T` may derive from any class."""
+    types = [nid for cls in _classes_of(graph, member) for nid in (cls, *_supertypes(graph, cls, supertype_cache))]
+    if any(data.get("relation") in _SUPERTYPE_RELATIONS and data.get("confidence") == "INFERRED"
+           for _source, _base, data in graph.out_edges(types, data=True)):
+        return frozenset()
+    return frozenset(str(graph.nodes[nid].get("label")) for nid in types)
+
+
+def may_run(names: frozenset[str], receiver: str | None) -> bool:
+    """Whether a call of a base class's method may run the one of the class with these
+    ``names``. Without a ``receiver`` it is made on an object of the base class itself."""
+    return not receiver or not names or receiver in names
+
+
+def _calls_by_base(graph: nx.DiGraph, overridden: str, names: frozenset[str], seen: set[str]) -> list[tuple]:
+    """The calls of ``overridden``, a method in SystemVerilog, that may run the one of the
+    class with these ``names``, each with only the places where it may."""
+    calls = []
+    for source, _target, data in [*graph.in_edges(overridden, data=True), *_mutual_calls(graph, overridden)]:
+        if source in seen or data.get("context") == "super_call":  # this runs that very method
+            continue
+        if places := [seen_at for seen_at in edge_evidence(data) if may_run(names, seen_at.get("receiver"))]:
+            place = {key: places[0].get(key) or data.get(key) for key in ("source_file", "source_location")}
+            calls.append((source, overridden, {**data, **place, "also_seen": places[1:]}))
+    return calls
+
+
 def _calls_by_class(graph: nx.DiGraph, constructor: str) -> dict[tuple[str, bool], list[tuple]]:
     """The edges to a constructor by the class of the caller, and by whether the caller is a
     constructor of another class than this one."""
     metadata = graph.nodes[constructor].get("metadata")
     if isinstance(metadata, dict) and metadata.get("kind") == "constructor":
-        return {}  # C# and VB.NET: `new` names the class that it builds
+        return {}  # C#, VB.NET and SystemVerilog: `new` builds the class that the code names
     calls: dict[tuple[str, bool], list[tuple]] = {}
     own = _classes_of(graph, constructor)
-    for edge in graph.in_edges(constructor, data=True):
+    for edge in [*graph.in_edges(constructor, data=True), *_mutual_calls(graph, constructor)]:
         for cls in _classes_of(graph, edge[0]):
             is_other = cls not in own and is_constructor(graph.nodes[edge[0]])
             calls.setdefault((cls, is_other), []).append(edge)
@@ -501,17 +541,23 @@ def affected_nodes(
         # member itself did not change: like the seed's members above, it is a
         # stepping stone, not a hit. Needs edge direction, so directed graphs only
         # (MultiDiGraph, what load_graph returns, is a DiGraph subclass).
-        own_constructor: list[tuple] = []
+        by_base: list[tuple] = []
         callers: list[tuple[str, bool]] | None = None
         if isinstance(graph, nx.DiGraph):
             for overridden in _overridden_members(graph, current, supertype_cache, base_member_cache):
+                # The UVM library runs each component and sequence there is by its base
+                # class. What it does for this one has an edge of its own.
+                if member_label(graph, overridden).startswith("uvm_") > member_label(graph, current).startswith("uvm_"):
+                    continue
                 if is_constructor(graph.nodes[overridden]):
                     # `Base("x")` does not run the constructor of a subclass.
                     if callers is None:
                         callers = _callers_of_own_constructor(graph, current, supertype_cache)
                     if overridden not in constructor_calls:
                         constructor_calls[overridden] = _calls_by_class(graph, overridden)
-                    own_constructor += [edge for key in callers for edge in constructor_calls[overridden].get(key, ())]
+                    by_base += [edge for key in callers for edge in constructor_calls[overridden].get(key, ())]
+                elif (graph.nodes[current].get("metadata") or {}).get("language") == "systemverilog":
+                    by_base += _calls_by_base(graph, overridden, class_names(graph, current, supertype_cache), seen)
                 elif overridden not in seen:
                     seen.add(overridden)
                     stepping_stones.add(overridden)
@@ -519,7 +565,7 @@ def affected_nodes(
                     # walked before the deeper nodes already queued
                     queue.appendleft((overridden, current_depth))
         if hasattr(graph, "in_edges"):
-            incoming = [*graph.in_edges(current, data=True), *own_constructor]
+            incoming = [*graph.in_edges(current, data=True), *by_base]
         else:
             incoming = []
             for _, neighbor, data in graph.edges(current, data=True):
@@ -528,14 +574,19 @@ def affected_nodes(
                         incoming.append((data["_src"], current, data))
                 else:
                     incoming.append((neighbor, current, data))
+        if isinstance(graph, nx.DiGraph):
+            incoming = [edge for edge in incoming if not _is_sent(edge[2])]
+            incoming += [(receiver, current, data) for _, receiver, data in graph.out_edges(current, data=True)
+                         if _is_sent(data)]
         for source, _target, data in [*incoming, *_mutual_calls(graph, current)]:
             relation = str(data.get("relation", ""))
             if relation not in relation_set:
                 continue
+            if current in stepping_stones and data.get("context") == "super_call":
+                continue  # `super.f()` runs that very member, never an override
             source = str(source)
-            queued = source in stepping_stones
-            if queued:
-                stepping_stones.discard(source)  # walked already; report it now
+            if source in stepping_stones:
+                stepping_stones.discard(source)  # really affected: report it now
             elif source in seen:
                 continue
             seen.add(source)
@@ -550,8 +601,8 @@ def affected_nodes(
                 via_lines=tuple(edge_lines(data)),
             )
             hits.append(hit)
-            if not queued:
-                queue.append((source, current_depth + 1))
+            # A stepping stone was walked before, but not the `super` calls to it.
+            queue.append((source, current_depth + 1))
 
     return hits
 

@@ -643,7 +643,10 @@ SystemVerilog calls follow the declared types of the fields, arrays and type par
 on their way (`m_env.agents[0].cfg.reset()`). On an object they are `INFERRED` with 0.85:
 its class may be derived from the declared one. So is a call that leaves a class with a
 base class outside the scan, which may declare that function too. `super.f()` has the
-context `super_call`, since it never runs an override of `f`. `randomize()` runs
+context `super_call`, since it never runs an override of `f`. Where the class of the
+object is certain and only inherits the method, `receiver` names that class:
+`drop.start()` on a `drop_seq` never runs what a sibling of `drop_seq` overrides, so
+`callers`, `chain` and `affected` leave it out there. `randomize()` runs
 `pre_randomize()` and `post_randomize()`. What a function returns is not followed, except
 that of `X::get()`.
 
@@ -677,6 +680,10 @@ register to a call that may do anything with it. That is `references` with the c
 `reads_from` or `writes_to`. `argument_of` names the task, function or macro. Of a plain name,
 as in `csr_wr(m_reg, 1)`, nothing is recorded, since most of them are data.
 
+The graph keeps one relation for two nodes. A module that calls a function or asserts a
+property of its own has only `contains` to it, and a method that writes and reads a register
+or an entry of the configuration database has only `writes_to`.
+
 UVM calls that are not followed: those on a register that a local `uvm_reg` or
 `get_reg_by_name()` stands for, put, get and transport imps, who takes the items out of a
 `uvm_tlm_analysis_fifo` (the link ends at the class that holds it), `uvm_event_pool`, the
@@ -691,8 +698,8 @@ except a class that overrides what its own base class creates. The build keeps o
 for two nodes: of a method that reads and writes the same register or entry, `writes_to` is
 left, and of a class that creates a component and connects its own port to it, `instantiates`.
 
-`explain`, `path`, `affected` and the MCP tools take the hierarchical name of an instance,
-as simulator logs print it: `tb.u_dut.u_fifo`, `uvm_test_top.env.m_agent.driver`. Each
+Commands take the hierarchical name of an instance, as simulator logs print it, wherever
+they take the name of a symbol: `tb.u_dut.u_fifo`, `uvm_test_top.env.m_agent.driver`. Each
 step has to hold the next one, itself or through a base class; a step that no instance is
 called (a generate block) is passed over. `uvm_test_top` is any test that can be run. With
 the name of a test in its place, `smoke_test.env.m_agent.driver` is about that test. If any

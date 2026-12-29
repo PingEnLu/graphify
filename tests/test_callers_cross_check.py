@@ -91,6 +91,21 @@ def test_the_others_are_named_in_a_fixed_order(tmp_path):
 
 
 @needs_rg
+@pytest.mark.parametrize("asked, ext, text, other", [
+    ("a.py:Log", "py", "class Log:\n    def __init__(self, x): pass\n\ndef load():\n    return Log(1)\n",
+     "Log: b.py:Log (1)"),
+    # a class and its constructor, with an edge to each
+    ("a.cs:Log", "cs", "class Log {\n  public Log(int x) {}\n}\nclass App {\n  Log Load() { return new Log(1); }\n}\n",
+     "Log: b.cs:Log (1)"),
+    ("Log.__init__", "py", "class Base:\n    def __init__(self): pass\n\nclass Log(Base):\n"
+     "    def __init__(self):\n        super().__init__()\n", "__init__: Base.__init__ (1)"),
+])
+def test_another_constructor_is_named_as_it_was_asked_for(tmp_path, asked, ext, text, other):
+    files = {f"a.{ext}": text} if asked.startswith("Log") else {f"{name}.{ext}": text for name in "ab"}
+    assert f"note: 1 more call line(s) lead to another {other}" in _callers(tmp_path, asked, files)
+
+
+@needs_rg
 @pytest.mark.parametrize("line, is_miss", [
     ("writer.close(); other.close()", True),  # only the first one has an edge
     ("other.close(writer.close())", True),

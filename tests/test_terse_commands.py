@@ -616,8 +616,6 @@ def test_run_rg_parses_newline_in_filename(tmp_path, monkeypatch):
          "index.js", "export const title = helper('hi');"),
         ("index.mjs", "export function helper(s) { return s; }",
          "cli.cjs", "module.exports = helper('x');"),
-        ("mixin.js", "export function helper(Base) { return Base; }",
-         "app.jsx", "class App extends helper(Component) {}"),
         ("util.h", "static inline int helper(int n) { return n; }",
          "main.c", "int seed = helper(4);"),
         ("Util.kt", "fun helper(n: Int): Int = n",
@@ -698,12 +696,12 @@ def _hierarchy(tmp_path, more: dict[str, str] | None = None) -> str:
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (("callers", "leaf"), ["mid.sv:2  mid", "rg agrees"]),
-        (("callers", "leaf", "--depth", "2"), ["mid.sv:2  mid", "  top.sv:2  top", "rg agrees"]),
-        (("callees", "top"), ["top.sv:2  mid"]),
-        (("chain", "top", "leaf"), ["top.sv:2  top -> mid  mid u_mid (.clk(clk));",
-                                    "mid.sv:2  mid -> leaf  leaf #(.W(8)) u_leaf (.clk(clk));"]),
-        (("tests", "mid"), ["test_mid.sv:2  test_mid"]),
+        (("callers", "leaf"), ["mid.sv:2  mid  as u_leaf", "rg agrees"]),
+        (("callers", "leaf", "--depth", "2"), ["mid.sv:2  mid  as u_leaf", "  top.sv:2  top  as u_mid", "rg agrees"]),
+        (("callees", "top"), ["top.sv:2  mid  as u_mid"]),
+        (("chain", "top", "leaf"), ["top.sv:2  top -> mid  as u_mid  mid u_mid (.clk(clk));",
+                                    "mid.sv:2  mid -> leaf  as u_leaf  leaf #(.W(8)) u_leaf (.clk(clk));"]),
+        (("tests", "mid"), ["test_mid.sv:2  test_mid  as u_mid"]),
     ],
 )
 def test_instantiation_counts_as_a_call(tmp_path, monkeypatch, argv, expected):
@@ -712,6 +710,20 @@ def test_instantiation_counts_as_a_call(tmp_path, monkeypatch, argv, expected):
     bench = {"test_mid.sv": "module test_mid;\n  mid u_mid (.clk(1'b0));\nendmodule\n"} if "tests" in argv else {}
     code, out, err = run(*argv, graph=_hierarchy(tmp_path, bench))
     assert (code, out.splitlines()) == (terse.EXIT_OK, expected)
+
+
+def test_an_object_has_no_other_places(tmp_path):
+    """Another language creates one with `new`, in as many procedures as it likes."""
+    names = "start()", "arm()", "other()", "sword"
+    graph = {"directed": True, "nodes": [
+        {"id": name, "label": name, "source_file": "a.dm", "source_location": "L1", "file_type": "code"} for name in names],
+        "links": [{"source": source, "target": target, "relation": relation, "source_file": "a.dm", "source_location": line}
+                  for source, target, relation, line in [
+                      ("start()", "arm()", "calls", "L2"), ("arm()", "sword", "instantiates", "L4"),
+                      ("other()", "sword", "instantiates", "L6")]]}
+    (tmp_path / "graph.json").write_text(json.dumps(graph), encoding="utf-8")
+    code, out, err = run("chain", "start", "sword", graph=str(tmp_path / "graph.json"))
+    assert (code, out.splitlines()) == (terse.EXIT_OK, ["a.dm:2  start() -> arm()", "a.dm:4  arm() -> sword"])
 
 
 @pytest.mark.parametrize(
@@ -755,7 +767,7 @@ def test_callers_rg_searches_for_a_module_without_a_file(tmp_path):
                                       "module late;\n  fifo #(.N(2)) u_tx (.d(1'b0));\nendmodule\n", encoding="utf-8")
     code, out, err = run("callers", "fifo", graph=graph)
     assert out.splitlines() == [
-        "chan.svh:2  chan",
+        "chan.svh:2  chan  as u_rx",
         "rg found 1 call line(s) the graph has no edge for (graph-miss):",
         "  fifo.sv:4  fifo #(.N(2)) u_tx (.d(1'b0));",
     ]

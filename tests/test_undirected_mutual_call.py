@@ -117,6 +117,30 @@ def test_affected_sees_the_dropped_leg_without_a_call_site(tmp_path):
     assert [h.node_id for h in affected_nodes(G, kept["_src"], relations=["calls"])] == [kept["_tgt"]]
 
 
+def test_affected_sees_the_dropped_leg_to_an_overridden_constructor(tmp_path):
+    """reset() runs the constructor of whatever class the object has."""
+    from graphify.affected import affected_nodes, load_graph
+    from graphify.export import to_json
+
+    G = _build(tmp_path, {"base.py": """\
+class Base:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.__init__()
+
+
+class Derived(Base):
+    def __init__(self):
+        super().__init__()
+"""})
+    assert to_json(G, {}, str(tmp_path / "graph.json"), force=True)
+    constructor = next(n for n in G if n.endswith("derived_init"))
+    hits = affected_nodes(load_graph(tmp_path / "graph.json"), constructor, relations=["calls"], depth=1)
+    assert [(h.node_id.rpartition("_")[2], h.via_lines) for h in hits] == [("reset", (6,))]
+
+
 MUTUAL_XFILE = {
     "a.py": (
         "from b import expand\n"
@@ -152,6 +176,21 @@ def test_chain_renders_each_hop_in_the_traversed_direction(tmp_path):
     assert "expand() -> visit()" in text
     assert "walk.py:7" in text
     assert "visit(node)" in text
+
+
+def test_chain_takes_the_dropped_leg_to_a_method_that_overrides(tmp_path):
+    """helper() calls the clean() of whatever class the object has."""
+    graph = _terse(_build(tmp_path, {"p.sv": """\
+class base; extern virtual task clean(); endclass
+task helper(base x);
+  x.clean();
+endtask
+task base::clean(); helper(this); endtask
+class other extends base; virtual task clean(); endtask endclass
+"""}), tmp_path)
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_chain(graph, "helper", "other.clean", out, err) == terse.EXIT_OK
+    assert out.getvalue() == "p.sv:3  helper() -> other.clean()  (as base.clean())  x.clean();\n"
 
 
 def _incremental_call_edges(root, changed=None):
