@@ -26,7 +26,7 @@ class DataProcessor extends BaseProcessor implements Processor;
     m_cfg = cfg;
   endfunction
 
-  function Result #(Payload) build(Payload input);
+  function Result #(Payload) build(Payload data);
     return current;
   endfunction
 
