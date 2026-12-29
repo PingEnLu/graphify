@@ -77,6 +77,14 @@ _EXT_TO_GLOB: dict[str, tuple[str, ...]] = {
     ".scala": ("*.scala",),
     ".dart": ("*.dart",),
 }
+# The method that a construction has its edge on: `_CONSTRUCTION_CTOR_NAME_BY_SUFFIX`
+# of extract.py, which takes too long to import here.
+_CONSTRUCTOR_BY_SUFFIX = {
+    **dict.fromkeys((".py", ".pyi"), "__init__"),
+    **{g[1:]: "constructor" for g in _JS_TS_GLOBS},
+    **dict.fromkeys((".php", ".phtml"), "__construct"),
+    ".rb": "initialize",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -461,28 +469,49 @@ def cmd_def(graph: TerseGraph, name: str, out, err) -> int:
     return EXIT_OK
 
 
+def _with_constructors(graph: TerseGraph, ids: set[str]) -> set[str]:
+    """``ids``, and the constructors of the classes among them: `Reader("x")` is a
+    call of `Reader.__init__` where the class declares one."""
+    found = set(ids)
+    for e in graph.links:
+        if e.get("relation") == "method" and graph.edge_src(e) in ids:
+            cls, member = graph.nodes.get(graph.edge_src(e), {}), graph.nodes.get(graph.edge_tgt(e), {})
+            name, metadata = _simple(_symbol_of_label(member.get("label") or "")), member.get("metadata")
+            ext = PurePosixPath(_norm_path(cls.get("source_file"))).suffix.lower()
+            if (name == _CONSTRUCTOR_BY_SUFFIX.get(ext)
+                    or isinstance(metadata, dict) and metadata.get("kind") == "constructor"  # Java, C#
+                    or _EXT_TO_GLOB.get(ext) == _C_CPP_GLOBS and name == cls.get("label")):
+                found.add(graph.edge_tgt(e))
+    return found
+
+
 def _resolve_one(graph: TerseGraph, name: str, out, err) -> "dict | int":
     nodes = resolve(graph, name)
     if not nodes:
         return _not_found(err, name)
     if len(nodes) > 1:
+        # A class and its constructor are one answer.
+        ids = {str(n["id"]) for n in nodes}
+        classes = [n for n in nodes if not str(n.get("label")).endswith("()")]
+        if len(classes) == 1 and ids <= _with_constructors(graph, {str(classes[0]["id"])}):
+            return classes[0]
         return _report_ambiguous(err, name, nodes, graph)
     return nodes[0]
 
 
 def _caller_rows(
-    graph: TerseGraph, target_id: str
+    graph: TerseGraph, target_ids: set[str]
 ) -> list[tuple[str, int | None, str, str]]:
-    """(file, line, caller_label, caller_id) for every call site into ``target_id``."""
+    """(file, line, caller_label, caller_id) for every call site into ``target_ids``."""
     rows: list[tuple[str, int | None, str, str]] = []
     seen: set[tuple[str, int | None, str, str]] = set()
     for e in graph.links:
         if e.get("relation") not in CALL_RELATIONS:
             continue
-        if graph.edge_tgt(e) == target_id:
+        if graph.edge_tgt(e) in target_ids:
             caller_id = graph.edge_src(e)
             sites = _edge_sites(e)
-        elif e.get("reverse_call") and graph.edge_src(e) == target_id:
+        elif e.get("reverse_call") and graph.edge_src(e) in target_ids:
             # The target is called through the reverse-direction leg the
             # undirected build dropped (#5944). The stamp carries the dropped
             # leg's call site; fall back to the caller's definition if absent.
@@ -523,10 +552,11 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     # Collect graph call sites for the primary target (for the rg reconciliation)
     # and print the caller tree to the requested depth.
     graph_sites: set[tuple[str, int]] = set()
-    visited: set[str] = {target_id}
+    target_ids = _with_constructors(graph, {target_id})
+    visited: set[str] = set(target_ids)
 
-    def walk(tid: str, level: int):
-        rows = _caller_rows(graph, tid)
+    def walk(tids: set[str], level: int):
+        rows = _caller_rows(graph, tids)
         for f, ln, caller_label, caller_id in rows:
             loc = f"{f}:{ln}" if ln else f
             print(f"{'  ' * level}{loc}  {caller_label}", file=out)
@@ -534,9 +564,9 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
                 graph_sites.add((f, ln))
             if level + 1 < depth and caller_id not in visited:
                 visited.add(caller_id)
-                walk(caller_id, level + 1)
+                walk({caller_id}, level + 1)
 
-    walk(target_id, 0)
+    walk(target_ids, 0)
 
     # rg cross-check over the target's language (non-optional: the graph
     # under-reports callers). Exclude the call sites the graph already has and the
@@ -586,15 +616,16 @@ def cmd_callees(graph: TerseGraph, name: str, out, err) -> int:
     if isinstance(node, int):
         return node
     source_id = str(node["id"])
+    source_ids = _with_constructors(graph, {source_id})
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
     for e in graph.links:
         if e.get("relation") not in CALL_RELATIONS:
             continue
-        if graph.edge_src(e) == source_id:
+        if graph.edge_src(e) in source_ids:
             callee_id = graph.edge_tgt(e)
             sites = _edge_sites(e)
-        elif e.get("reverse_call") and graph.edge_tgt(e) == source_id:
+        elif e.get("reverse_call") and graph.edge_tgt(e) in source_ids:
             # The source's own call into the surviving edge's source was the
             # reverse-direction duplicate the undirected build dropped
             # (#5944); the stamp carries the dropped leg's call site.
@@ -638,8 +669,8 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
         return _not_found(err, from_name)
     if not goals:
         return _not_found(err, to_name)
-    goal_ids = {str(n["id"]) for n in goals}
-    start_ids = {str(n["id"]) for n in starts}
+    goal_ids = _with_constructors(graph, {str(n["id"]) for n in goals})
+    start_ids = _with_constructors(graph, {str(n["id"]) for n in starts})
 
     # Adjacency over directed call edges, keeping the edge for later rendering.
     adj: dict[str, list[tuple[str, dict]]] = {}
