@@ -7,22 +7,17 @@ from pathlib import Path
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes, _read_text
 
 
-def _sv_first_identifier(node, source: bytes) -> str | None:
-    """First `simple_identifier` under node in pre-order, or None.
+def _sv_name(node, source: bytes) -> str | None:
+    name = node.child_by_field_name("name") if node is not None else None
+    return _read_text(name, source) if name is not None else None
 
-    tree-sitter-verilog 1.0.3 nests declaration names a few levels deep instead
-    of exposing a `name` field. Scope the search to the right child node (e.g.
-    `function_identifier`) or this returns the return-type instead of the name.
-    """
-    if node is None:
-        return None
-    for child in node.children:
-        if child.type == "simple_identifier":
-            return _read_text(child, source)
-        found = _sv_first_identifier(child, source)
-        if found:
-            return found
-    return None
+def _sv_module_name(node, source: bytes) -> str | None:
+    """Name of the module that ``node`` is the header of, or None. `module m (.*);` has it on
+    the declaration, and of `module m ({a, b});` the parser leaves loose words in an ERROR node."""
+    if node.type in ("module_ansi_header", "module_nonansi_header", "module_declaration"):
+        return _sv_name(node, source)
+    name = node.next_sibling if node.type == "module_keyword" and node.parent.type == "ERROR" else None
+    return _read_text(name, source) if name is not None and name.type == "simple_identifier" else None
 
 def _sv_child(node, type_name: str) -> object | None:
     if node is None:
@@ -70,8 +65,25 @@ _SV_PARAM_RE = re.compile(
     r"([A-Za-z_]\w*(?:\s*#\s*" + _SV_PARENS + r")?)\s+\w+"
 )
 
+# `ASSERT(Ack_A, req |-> ##[1:5] ack): a macro takes any text, the grammar only
+# expressions. At the `##` it loses what follows in the module.
+_SV_MACRO_CALL = re.compile(rb'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|(`\w+\s*\()|(\()|(\))', re.S)
+
+def _sv_without_delays(source: bytes) -> bytes:
+    """``source`` with blanks for the arguments of a macro that has a cycle delay in them."""
+    parts, done, start, depth = [], 0, 0, 0
+    for token in _SV_MACRO_CALL.finditer(source):  # a comment, a string, a macro call, `(` or `)`
+        if not depth:
+            start, depth = token.end(), int(token[1] is not None)
+        elif token.lastindex:
+            depth += -1 if token[3] else 1
+            if not depth and b"##" in (arguments := source[start:token.start()]):
+                parts += source[done:start], re.sub(rb"[^\r\n\\]", b" ", arguments)
+                done = token.start()
+    return b"".join([*parts, source[done:]])
+
 def _sv_strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    text = re.sub(r"/\*.*?\*/", lambda comment: "\n" * comment[0].count("\n"), text, flags=re.DOTALL)
     return re.sub(r"//.*", "", text)
 
 def _sv_split_type_list(text: str) -> list[str]:
@@ -124,7 +136,7 @@ def _augment_systemverilog_semantics(
     label_to_nid = {node["label"]: node["id"] for node in nodes}
 
     def line_for(offset: int) -> int:
-        return raw.count("\n", 0, offset) + 1
+        return text.count("\n", 0, offset) + 1
 
     def add_node(nid: str, label: str, line: int) -> None:
         if nid not in seen_ids:
@@ -161,7 +173,7 @@ def _augment_systemverilog_semantics(
         class_name = match.group(2)
         header = match.group(3) or ""
         body = match.group(4) or ""
-        line = line_for(match.start())
+        line, body_line = line_for(match.start()), line_for(match.start(4))
         # `#(type T = Payload)` declares `T` as a class type parameter, not a
         # referenced type — collect these to skip below.
         type_params = frozenset(re.findall(r"\btype\s+(\w+)", header))
@@ -202,13 +214,13 @@ def _augment_systemverilog_semantics(
             # Count to the start of the type token (group 1), not the match
             # start: `^\s*` consumes the leading newline(s), so field.start()
             # would resolve to the class's line instead of the field's.
-            field_line = line + body_without_methods.count("\n", 0, field.start(1))
+            field_line = body_line + body_without_methods.count("\n", 0, field.start(1))
             for ref_name, role in _sv_collect_type_refs(field.group(1), skip=type_params):
                 add_edge(class_nid, ref_name, "references", field_line, "generic_arg" if role == "generic_arg" else "field")
 
         for fm in _SV_FUNC_RE.finditer(body):
             return_type, func_name, params = fm.group(1), fm.group(2), fm.group(3)
-            func_line = line + body.count("\n", 0, fm.start())
+            func_line = body_line + body.count("\n", 0, fm.start())
             func_nid = _make_id(class_nid, func_name)
             add_node(func_nid, func_name, func_line)
             edges.append({"source": class_nid, "target": func_nid, "relation": "method",
@@ -226,7 +238,7 @@ def _augment_systemverilog_semantics(
 
         for tm in _SV_TASK_RE.finditer(body):
             task_name, params = tm.group(1), tm.group(2)
-            task_line = line + body.count("\n", 0, tm.start())
+            task_line = body_line + body.count("\n", 0, tm.start())
             task_nid = _make_id(class_nid, task_name)
             add_node(task_nid, task_name, task_line)
             edges.append({"source": class_nid, "target": task_nid, "relation": "method",
@@ -244,16 +256,16 @@ def extract_verilog(path: Path) -> dict:
     SystemVerilog class semantics (inherits/implements edges, field/parameter/
     return-type references) from .v/.sv files."""
     try:
-        import tree_sitter_verilog as tsverilog
+        import tree_sitter_systemverilog as tsverilog
         from tree_sitter import Language, Parser
     except ImportError:
-        return {"nodes": [], "edges": [], "error": "tree_sitter_verilog not installed"}
+        return {"nodes": [], "edges": [], "error": "tree_sitter_systemverilog not installed"}
 
     try:
         language = Language(tsverilog.language())
         parser = Parser(language)
         source = _read_source_bytes(path)
-        tree = parser.parse(source)
+        tree = parser.parse(_sv_without_delays(source))
         root = tree.root_node
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}
@@ -286,17 +298,21 @@ def extract_verilog(path: Path) -> dict:
     local_modules: set[str] = set()
 
     def _scan_modules(node) -> None:
-        if node.type == "module_declaration":
-            mn = _sv_first_identifier(_sv_child(node, "module_header"), source)
-            if mn:
-                local_modules.add(mn)
+        mn = _sv_module_name(node, source)
+        if mn:
+            local_modules.add(mn)
         for child in node.children:
             _scan_modules(child)
 
     _scan_modules(root)
 
-    def walk(node, module_nid: str | None = None) -> None:
+    # A header opens a module and `endmodule` closes it. The parser may put them
+    # elsewhere than in one `module_declaration` when it cannot read a part between.
+    open_modules: list[str] = []
+
+    def walk(node) -> None:
         t = node.type
+        module_nid = open_modules[-1] if open_modules else None
 
         # SystemVerilog class bodies are handled by _augment_systemverilog_semantics
         # (regex over source text). Skip their subtrees so in-class methods are not
@@ -304,23 +320,25 @@ def extract_verilog(path: Path) -> dict:
         if t in ("class_declaration", "interface_class_declaration"):
             return
 
-        if t == "module_declaration":
-            mod_name = _sv_first_identifier(_sv_child(node, "module_header"), source)
-            if mod_name:
-                line = node.start_point[0] + 1
-                nid = _make_id(stem, mod_name)
-                add_node(nid, mod_name, line)
-                add_edge(file_nid, nid, "defines", line)
-                for child in node.children:
-                    walk(child, nid)
-                return
+        mod_name = _sv_module_name(node, source)
+        if mod_name:
+            line = node.start_point[0] + 1
+            nid = _make_id(stem, mod_name)
+            add_node(nid, mod_name, line)
+            add_edge(file_nid, nid, "defines", line)
+            is_extern = node.prev_sibling is not None and node.prev_sibling.type == "extern"
+            if nid != module_nid and not is_extern:  # `ifdef may give one module two headers
+                open_modules.append(nid)
+
+        elif t == "endmodule" and open_modules and not node.is_missing:
+            open_modules.pop()
 
         # `function_prototype` only appears inside class/interface-class bodies
         # (skipped above) and nests its name differently; it is intentionally not
         # handled here.
         elif t == "function_declaration":
             fn_body = _sv_child(node, "function_body_declaration")
-            func_name = _sv_first_identifier(_sv_child(fn_body, "function_identifier"), source)
+            func_name = _sv_name(fn_body, source)
             if func_name:
                 line = node.start_point[0] + 1
                 parent = module_nid or file_nid
@@ -330,7 +348,7 @@ def extract_verilog(path: Path) -> dict:
 
         elif t == "task_declaration":
             tk_body = _sv_child(node, "task_body_declaration")
-            task_name = _sv_first_identifier(_sv_child(tk_body, "task_identifier"), source)
+            task_name = _sv_name(tk_body, source)
             if task_name:
                 line = node.start_point[0] + 1
                 parent = module_nid or file_nid
@@ -351,14 +369,10 @@ def extract_verilog(path: Path) -> dict:
                         add_edge(src_nid, tgt_nid, "imports_from", line)
 
         elif t in ("module_instantiation", "checker_instantiation"):
-            # `leaf u_leaf();` parses as checker_instantiation in 1.0.3;
-            # module_instantiation (when it occurs) exposes a `module_type` field.
-            # Both reduce to the first identifier under the node — the instantiated
-            # type, not the instance name (which appears later).
+            # The `instance_type` field is the instantiated type, not the instance name.
             if module_nid:
-                type_node = node.child_by_field_name("module_type")
-                inst_type = (_read_text(type_node, source).strip() if type_node
-                             else _sv_first_identifier(node, source))
+                type_node = node.child_by_field_name("instance_type")
+                inst_type = _read_text(type_node, source).strip() if type_node else None
                 if inst_type:
                     line = node.start_point[0] + 1
                     if inst_type in local_modules:
@@ -386,7 +400,7 @@ def extract_verilog(path: Path) -> dict:
                     add_edge(module_nid, tgt_nid, "instantiates", line)
 
         for child in node.children:
-            walk(child, module_nid)
+            walk(child)
 
     walk(root)
     _augment_systemverilog_semantics(
