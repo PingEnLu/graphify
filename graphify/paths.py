@@ -539,6 +539,18 @@ def disambiguate_ambiguous_candidates(
         {c: candidate_files.get(c, "") for c in survivors},
     )
 
+
+def is_constructor(node: dict) -> bool:
+    """Whether a node is the constructor of its class."""
+    label, metadata, path = node.get("label"), node.get("metadata"), str(node.get("source_file"))
+    return (label in (".__init__()", ".__new__()", ".constructor()", ".__construct()")
+            # Any other language may have an ordinary method of these names.
+            or label == ".initialize()" and path.endswith((".rb", ".rake"))
+            or label == ".init()" and path.endswith(".swift")
+            # C# and VB.NET
+            or isinstance(metadata, dict) and metadata.get("kind") == "constructor")
+
+
 # Bare directory name even when GRAPHIFY_OUT is an absolute path. Used by path
 # guards that walk parents looking for the output directory by name.
 GRAPHIFY_OUT_NAME = os.path.basename(os.path.normpath(GRAPHIFY_OUT))

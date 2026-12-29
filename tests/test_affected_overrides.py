@@ -11,8 +11,10 @@ import json
 from pathlib import Path
 
 import networkx as nx
+import pytest
 
 from graphify.affected import affected_nodes, load_graph
+from graphify.build import build_from_json
 from graphify.extract import extract
 
 
@@ -284,3 +286,142 @@ def test_affected_indexes_base_members_once_per_walk(monkeypatch):
     assert _hits(graph, "Derived", depth=1) == {f"caller_{i}": 1 for i in range(size)}
     # The base can also be visited by the inheritance walk.
     assert base_scans <= 3
+
+
+def _affected(root: Path, name: str, text: str, cls: str) -> set[str]:
+    """The labels that `affected CLS --depth 1` lists for a project of one file."""
+    (root / name).write_text(text, encoding="utf-8")
+    g = build_from_json(extract([root / name], cache_root=root, parallel=False), directed=True)
+    seed = [n for n, d in g.nodes(data=True) if d.get("label") == cls][-1]
+    return {g.nodes[h.node_id]["label"] for h in affected_nodes(g, seed, depth=1)}
+
+
+@pytest.mark.parametrize("name, text", [
+    ("lib.py", """\
+class Base:
+    def __init__(self, name): pass
+class Printer(Base):
+    def __init__(self, name): super().__init__(name)
+class Agent(Base):
+    def __init__(self, name): super().__init__(name)
+def make(): return Base("x")
+def make_agent(): return Agent("x")
+"""),
+    ("lib.py", """\
+class Base:
+    def __new__(cls, name): return super().__new__(cls)
+class Printer(Base):
+    def __new__(cls, name): return super().__new__(cls, name)
+class Agent(Base):
+    def __new__(cls, name): return super().__new__(cls, name)
+def make(): return Base("x")
+def make_agent(): return Agent("x")
+"""),
+    ("lib.ts", """\
+class Base { constructor(name: string) {} }
+class Printer extends Base { constructor(name: string) { super(name); } }
+class Agent extends Base { constructor(name: string) { super(name); } }
+function make() { return new Base("x"); }
+function make_agent() { return new Agent("x"); }
+"""),
+    ("lib.php", """\
+<?php
+class Base { function __construct($name) {} }
+class Printer extends Base { function __construct($name) { parent::__construct($name); } }
+class Agent extends Base { function __construct($name) { parent::__construct($name); } }
+function make() { return new Base("x"); }
+function make_agent() { return new Agent("x"); }
+"""),
+    ("lib.rb", """\
+class Base; def initialize(name); end; end
+class Printer < Base; def initialize(name); super; end; end
+class Agent < Base; def initialize(name); super; end; end
+def make; Base.new("x"); end
+def make_agent; Agent.new("x"); end
+"""),
+    ("lib.swift", """\
+class Base { init(name: String) {} }
+class Printer: Base { override init(name: String) { super.init(name: name) } }
+class Agent: Base { override init(name: String) { super.init(name: name) } }
+func make() -> Base { return Base.init(name: "x") }
+func make_agent() -> Agent { return Agent.init(name: "x") }
+"""),
+], ids=["python", "python_new", "typescript", "php", "ruby", "swift"])
+def test_a_constructor_overrides_nothing(tmp_path, name, text):
+    """To build a `Base` or a `Printer` never runs the constructor of `Agent`."""
+    assert _affected(tmp_path, name, text, "Agent") == {"make_agent()"}
+
+
+def test_a_constructor_that_an_object_calls_on_itself_is_its_own(tmp_path):
+    """`clone()` of an `Agent` runs the constructor of `Agent`."""
+    assert _affected(tmp_path, "lib.js", """\
+class Base {
+  constructor(name) { this.name = name; }
+  clone() { return new this.constructor(this.name); }
+}
+class Agent extends Base { constructor(name) { super(name); } }
+""", "Agent") == {".clone()"}
+    assert _affected(tmp_path, "lib.py", """\
+class Base:
+    def __init__(self): self.count = 0
+    def reset(self): self.__init__()
+class Agent(Base):
+    def __init__(self): super().__init__()
+""", "Agent") == {".reset()"}
+    # The method may stand in a class between the two.
+    assert _affected(tmp_path, "lib.py", """\
+class Base:
+    def __init__(self): self.count = 0
+class Middle(Base):
+    def reset(self): self.__init__()
+class Agent(Middle):
+    def __init__(self): super().__init__()
+""", "Agent") == {".reset()"}
+    assert _affected(tmp_path, "lib.swift", """\
+class Base {
+  required init(name: String) {}
+  convenience init(count: Int) { self.init(name: "x") }
+}
+class Agent: Base { required init(name: String) { super.init(name: name) } }
+""", "Agent") == {".init()"}
+
+
+@pytest.mark.parametrize("both, expected", [
+    ("class Both(Printer, Agent): pass", {"Both", ".__init__()"}),
+    ("class One(Agent): pass", {"One"}),
+])
+def test_a_sibling_runs_it_only_if_a_class_derives_from_both(tmp_path, both, expected):
+    """The `super().__init__()` of `Printer` leads to `Agent` in a `Both`."""
+    assert _affected(tmp_path, "lib.py", f"""\
+class Base:
+    def __init__(self): pass
+class Printer(Base):
+    def __init__(self): super().__init__()
+class Agent(Base):
+    def __init__(self): super().__init__()
+{both}
+""", "Agent") == expected
+
+
+def test_other_languages_may_have_an_ordinary_method_initialize(tmp_path):
+    assert _affected(tmp_path, "lib.py", """\
+class Service:
+    def initialize(self): pass
+class Clock(Service):
+    def initialize(self): pass
+def start(service: Service): service.initialize()
+""", "Clock") == {"start()"}
+
+
+def test_csharp_constructors_of_the_same_name_override_nothing(tmp_path):
+    """Both have the label `Reader.Reader()`. The kind tells them from an ordinary method."""
+    assert _affected(tmp_path, "Lib.cs", """\
+namespace A { public class Reader { public Reader(int x) { } } }
+namespace B { public class Reader : A.Reader { public Reader(int x) : base(x) { } } }
+namespace C {
+    public class App {
+        A.Reader Plain() { return new A.Reader(1); }
+        B.Reader Make() { return new B.Reader(1); }
+    }
+}
+""", "Reader") == {"App.Make()"}
