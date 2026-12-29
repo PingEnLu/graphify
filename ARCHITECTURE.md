@@ -691,6 +691,15 @@ except a class that overrides what its own base class creates. The build keeps o
 for two nodes: of a method that reads and writes the same register or entry, `writes_to` is
 left, and of a class that creates a component and connects its own port to it, `instantiates`.
 
+`explain`, `path`, `affected` and the MCP tools take the hierarchical name of an instance,
+as simulator logs print it: `tb.u_dut.u_fifo`, `uvm_test_top.env.m_agent.driver`. Each
+step has to hold the next one, itself or through a base class; a step that no instance is
+called (a generate block) is passed over. `uvm_test_top` is any test that can be run. With
+the name of a test in its place, `smoke_test.env.m_agent.driver` is about that test. If any
+test overrides the class of a component, both classes are found. A register has the name that
+UVM prints: `uart_reg_block.ctrl`. The last part alone, `u_fifo` or `ctrl`, will do if no
+symbol is called that. The answer is about the module or class, and so about every instance.
+
 Graphs built before these rules keep the old nodes and edges of unchanged Verilog files:
 rebuild them with `graphify extract . --code-only --force`.
 

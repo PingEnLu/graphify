@@ -326,6 +326,21 @@ def edge_lines(d: dict) -> list[int]:
     return sorted(lines)
 
 
+def edge_instances(d: dict) -> dict[str, list[str]]:
+    """The instances that an ``instantiates`` edge stands for, in the order of the source:
+    their name -> where it is, `L9`, or `other.sv:L9` for a file that is not that of the edge.
+    A name can be there twice, in two branches of an `ifdef` or of a generate block."""
+    places: dict[str, set[tuple[str, int, str]]] = {}
+    for ev in edge_evidence(d):
+        if ev.get("instance"):
+            other = "" if ev.get("source_file") in (None, "", d.get("source_file")) else f"{ev['source_file']}:"
+            line = str(ev.get("source_location") or "")
+            number = int(line[1:]) if re.fullmatch(r"L\d+", line) else 0
+            places.setdefault(str(ev["instance"]), set()).add((other, number, other + line))
+    ordered = sorted(places.items(), key=lambda item: (min(item[1]), item[0]))
+    return {name: [place for _, _, place in sorted(found)] for name, found in ordered}
+
+
 def member_label(G, nid) -> str:
     """A node's label, for a method with its class: `Widget.run()` instead of `.run()`.
 

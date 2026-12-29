@@ -702,6 +702,8 @@ class _SvFile:
         nid = self.declare(name, "class", scope, line)
         inner = self.open_scope(nid, "class", scope, self.type_params(
             next((n for n in header if n.type == "parameter_port_list"), None)))
+        if inner.type_params:
+            self.by_id[nid]["metadata"]["is_generic"] = True  # nothing creates it by its name
         is_interface = any(n.type == "interface" for n in header)
         for previous, base in zip(header, header[1:]):
             if base.type == ";":

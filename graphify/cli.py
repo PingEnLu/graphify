@@ -3370,7 +3370,10 @@ def dispatch_command(cmd: str) -> None:
             print(_explain_usage)
             return
         from graphify.build import member_label
-        from graphify.serve import _confidence_tag, _is_ambiguity_refusal, _resolve_single_node, placeholder_note
+        from graphify.serve import (
+            _confidence_tag, _instances_suffix, _is_ambiguity_refusal, _resolve_single_node, _type_and_kind,
+            placeholder_note,
+        )
 
         label = sys.argv[2]
         graph_path = _default_graph_path()
@@ -3393,7 +3396,7 @@ def dispatch_command(cmd: str) -> None:
         print(
             f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip()
         )
-        print(f"  Type:      {d.get('file_type', '')}")
+        print(f"  Type:      {_type_and_kind(d)}")
         if d.get("warning"):
             print(f"  warning: {d['warning']}")
         print(f"  Community: {d.get('community_name') or d.get('community', '')}")
@@ -3442,7 +3445,9 @@ def dispatch_command(cmd: str) -> None:
                 )
         if connections:
             print(f"\nConnections ({len(connections)}):")
-            connections.sort(key=lambda c: G.degree(c[1]), reverse=True)
+            # The structure of a design first: a leaf cell has few connections.
+            structure = {"instantiates": 2, "connects_to": 1, "overrides": 1}
+            connections.sort(key=lambda c: (structure.get(c[2].get("relation"), 0), G.degree(c[1])), reverse=True)
             shown = connections if show_all else connections[:20]
             for direction, nb, edata in shown:
                 rel = edata.get("relation", "")
@@ -3456,7 +3461,7 @@ def dispatch_command(cmd: str) -> None:
                 loc = ",".join(f"L{n}" for n in lines) if len(lines) > 1 else (edata.get("source_location") or "")
                 sfile = edata.get("source_file") or ""
                 at = f" {sfile}:{loc}" if loc else ""
-                print(f"  {arrow} {member_label(G, nb)} [{rel}] [{conf}]{at}")
+                print(f"  {arrow} {member_label(G, nb)} [{rel}] [{conf}]{at}{_instances_suffix(edata)}")
             if len(connections) > len(shown):
                 remainder = connections[len(shown):]
                 print(f"  ... and {len(remainder)} more (--all lists all {len(connections)})")

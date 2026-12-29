@@ -19,8 +19,9 @@ from networkx.readwrite import json_graph
 from graphify.paths import consumed, is_definition, nearest_declaring, read_graph_json
 from graphify.security import sanitize_label, check_graph_file_size_cap, _CONTROL_CHAR_RE
 from graphify.build import (
-    _CONFIDENCE_RANK, _GENERIC_RELATIONS, edge_datas, edge_evidence, has_parallel_links, member_label)
+    _CONFIDENCE_RANK, _GENERIC_RELATIONS, edge_datas, edge_evidence, edge_instances, has_parallel_links, member_label)
 from graphify.paths import default_graph_json as _default_graph_json, _is_test_path
+from graphify.instance_path import resolve_instance_path
 
 try:
     with warnings.catch_warnings():
@@ -1419,8 +1420,14 @@ _HERITAGE_RELATIONS = frozenset({"inherits", "implements", "extends"})
 # with `context="cross_repo"` (#3152), so a filter that only read `context`
 # dropped exactly the calls that cross a repository boundary from "who calls
 # X". The shared-type links carry the same context but another relation, so
-# they stay out.
-_CONTEXT_RELATIONS: dict[str, frozenset[str]] = {"call": frozenset({"calls"})}
+# they stay out. "Which modules use the FIFO" asks for instances if the design is
+# written in a hardware language, where a module is not something to import, and so
+# does "which members does the agent have": its parts are fields that it creates.
+_CONTEXT_RELATIONS: dict[str, frozenset[str]] = {
+    "call": frozenset({"calls"}),
+    "field": frozenset({"instantiates"}),
+    "import": frozenset({"instantiates"}),
+}
 
 
 def _normalize_context_filters(filters: list[str] | None) -> list[str]:
@@ -1860,7 +1867,7 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                         f"EDGE {sanitize_label(name(src))} "
                         f"--{sanitize_label(str(d.get('relation', '')))} "
                         f"[{sanitize_label(str(d.get('confidence', '')))}{context_suffix}]--> "
-                        f"{sanitize_label(name(tgt))}{at_suffix}"
+                        f"{sanitize_label(name(tgt))}{at_suffix}{_instances_suffix(d)}"
                     )
                     out.append(line)
         return out
@@ -2134,7 +2141,7 @@ def _query_graph_text(
     # matching `explain` and `path` (#4511). A sentence, or a bare keyword that
     # only prefix/substring-matches labels, is not an ambiguous node name and
     # falls through to keyword scoring (#4517).
-    _refusal = _query_name_refusal(G, question)
+    _refusal = _query_name_refusal(G, question, is_question=True)
     if _refusal:
         return _refusal
     terms = _query_terms(question)
@@ -2494,6 +2501,35 @@ def _no_member_match_message(G: nx.Graph, label: str) -> str | None:
     return msg
 
 
+def _instances_called(G: nx.Graph, name: str) -> list[str]:
+    """The modules and classes with an instance `u_fifo`, or `tb.u_dut.u_fifo`, and no
+    placeholder for one that is there. The edges that this takes are memoized like
+    `_node_fields`."""
+    cached = G.graph.get("_instance_edges_cache")
+    n = G.number_of_nodes()
+    if cached is None or cached[0] != n:
+        cached = n, [(d.get("_src", u), d.get("_tgt", v), d) for u, v, d in G.edges(data=True)
+                     if d.get("relation") in {"instantiates", "inherits"}]
+        G.graph["_instance_edges_cache"] = cached
+    found = resolve_instance_path(name, G.nodes, cached[1])
+    defined = {G.nodes[nid].get("label") for nid in found if G.nodes[nid].get("source_file")}
+    return [nid for nid in found if G.nodes[nid].get("source_file") or G.nodes[nid].get("label") not in defined]
+
+
+def _is_spelled(G: nx.Graph, nid: str, name: str) -> bool:
+    """Whether *nid* is called *name*, in the same case: `CTRL` and `ctrl` are two names."""
+    def bare(text: object) -> str:
+        return str(text or "").strip().lstrip(".").removesuffix("()")
+
+    return bare(G.nodes[nid].get("label")) == bare(name)
+
+
+def _are_instances(G: nx.Graph, label: str, tier: list[str]) -> bool:
+    """Whether *tier* holds the modules or classes that instances called *label* are made
+    of, and not symbols of that name."""
+    return tier == _instances_called(G, label) and not any(_is_spelled(G, nid, label) for nid in tier)
+
+
 def _find_node_tiers(
     G: nx.Graph, label: str
 ) -> tuple[list[str], list[str], list[str], list[str]]:
@@ -2597,8 +2633,15 @@ def _find_node_tiers(
     # are refused with their candidates rather than one of them guessed.
     if not (source_exact or exact):
         members = _resolve_qualified_member(G, label)
+        if not members and not _names_source_file(G, label):
+            members = _instances_called(G, label)
         if members:
             return [], members, [], []
+
+    # The register `CTRL`, an instance, and a module `ctrl` are two names as well.
+    if exact and not source_exact and not any(_is_spelled(G, nid, label) for nid in exact) and (
+            instances := _instances_called(G, label)):
+        return [], instances, exact + prefix, substring
 
     # The tiers fold case, so in a case-sensitive language `Run` and `run` (two
     # symbols the extractor keeps apart, #2779) tie in `exact` and every lookup is
@@ -2696,8 +2739,14 @@ def find_node_ambiguity(G: nx.Graph, label: str) -> list[str]:
     """
     for tier in _find_node_tiers(G, label):
         if tier:
-            return _rivals_across_files(G, tier)
+            return _rivals(G, label, tier)
     return []
+
+
+def _rivals(G: nx.Graph, label: str, tier: list[str]) -> list[str]:
+    """`_rivals_across_files`. Of modules and classes that have no more in common than an
+    instance called *label*, nobody would look for another one in the same file: all of them."""
+    return tier if len(tier) > 1 and _are_instances(G, label, tier) else _rivals_across_files(G, tier)
 
 
 def _rivals_across_files(G: nx.Graph, tier: list[str]) -> list[str]:
@@ -2797,7 +2846,7 @@ def _resolve_single_node(G: nx.Graph, label: str) -> tuple[str | None, str | Non
     return tier[0], None
 
 
-def _query_name_refusal(G: nx.Graph, label: str) -> str | None:
+def _query_name_refusal(G: nx.Graph, label: str, is_question: bool = False) -> str | None:
     """Refuse a `query`/`--seed` value only when it is a literal node NAME that
     matches several nodes, not when it is merely a search keyword.
 
@@ -2812,8 +2861,8 @@ def _query_name_refusal(G: nx.Graph, label: str) -> str | None:
     """
     source_exact, exact, _prefix, _substring = _find_node_tiers(G, label)
     tier = source_exact or exact
-    if not tier:
-        return None
+    if not tier or is_question and "." not in label and _are_instances(G, label, tier):
+        return None  # `driver` is what many instances are called, and no node: a keyword
     refusal = _tier_refusal(G, label, tier,
                             file_query=bool(source_exact) and "::" not in label)
     return refusal if _is_ambiguity_refusal(refusal) else None
@@ -2826,7 +2875,7 @@ def _tier_refusal(G: nx.Graph, label: str, tier: list[str], *, file_query: bool)
     of them refuse the same lookups. A file-path query is the one exception: its
     tier is the file node followed by its members, which is precedence, not a tie.
     """
-    rivals = _rivals_across_files(G, tier)
+    rivals = _rivals(G, label, tier)
     if rivals:
         return _ambiguity_message(G, label, rivals)
     # A dotted Python symbol's tier is symbols, not a file followed by its
@@ -2846,7 +2895,15 @@ def _is_ambiguity_refusal(message: str | None) -> bool:
     return message is not None and message.startswith(_AMBIGUOUS)
 
 
-def _ambiguity_message(G: nx.Graph, label: str, rivals: list[str]) -> str:
+def _ambiguity_message(G: nx.Graph, label: str, rivals: list[str], limit: int = 20) -> str:
+    if _are_instances(G, label, rivals):
+        lines = [f"  {G.nodes[r].get('label')}  {G.nodes[r].get('source_file') or ''}".rstrip() + f"\n    id: {r}"
+                 for r in rivals]
+        if len(lines) > limit:
+            lines[limit:] = [f"  ... and {len(lines) - limit} more"]
+        return "\n".join([
+            f"{_AMBIGUOUS}instances of {len(rivals)} definitions are called '{label}'.", *lines,
+            "Retry with the name of one of them, with the path of the instance, or with the full node id."])
     # Name the repo only when the candidates span several: that is when the bare path is
     # not enough to tell them apart (#4512). One repo, or a graph with no `repo`, keeps
     # the plain path.
@@ -3410,6 +3467,25 @@ def _community_header(cid: int, community_name) -> str:
     return base
 
 
+def _instances_suffix(d: dict, limit: int = 8) -> str:
+    """`` as u_rx, u_tx``: the names that an ``instantiates`` edge gives its target. With
+    several lines `` as u_rx (L9), u_tx (L11)``: an edge has one location, or a list of them."""
+    names = edge_instances(d)
+    has_lines = len({place for places in names.values() for place in places}) > 1
+    shown = [f"{name} ({','.join(places)})" if has_lines else name for name, places in names.items()]
+    more = f" and {len(shown) - limit} more" if len(shown) > limit else ""
+    if d.get("context") == "bind":  # known of one place only, that of the edge itself
+        more += ", at least one by bind" if has_lines else " by bind"
+    return f" as {sanitize_label(', '.join(shown[:limit]) + more)}" if names else ""
+
+
+def _type_and_kind(d: dict) -> str:
+    """``code (module)``: the file type of a node, and what it declares if that is known."""
+    metadata, file_type = d.get("metadata"), str(d.get("file_type", ""))
+    kind = metadata.get("kind") if isinstance(metadata, dict) else None
+    return sanitize_label(f"{file_type} ({kind})" if kind and kind != file_type else file_type)
+
+
 def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
     """One output line per relationship incident to ``nid``.
 
@@ -3423,7 +3499,7 @@ def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
         return (
             f" at={sanitize_label(str(d.get('source_file') or ''))}:{sanitize_label(loc)}"
             if loc else ""
-        )
+        ) + _instances_suffix(d)
     lines: list[str] = []
     for nb in G.successors(nid):
         for d in edge_datas(G, nid, nb):
@@ -3884,7 +3960,7 @@ def _build_server(graph_path: str):
               if d.get("definition_file") else []),
             *(["  Section: get_section returns this Markdown section's text"]
               if _is_section_node(d) else []),
-            f"  Type: {sanitize_label(str(d.get('file_type', '')))}",
+            f"  Type: {_type_and_kind(d)}",
             f"  Community: {sanitize_label(str(d.get('community_name') or d.get('community', '')))}",
             f"  Degree: {G.degree(nid)}",
             *attrs_line,
