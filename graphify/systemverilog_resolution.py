@@ -12,9 +12,11 @@ A name is bound only where these rules leave one declaration. The edge is marked
 INFERRED where they cannot rule out another: an imported package outside the
 scan may declare the name too, a type parameter has only its default to go by,
 or the only file that declares a class is one that nothing in the scan includes.
-A base class outside the scan is taken to declare no type of that name. Of
-several modules or files with the wanted name (vendored copies, technology
-cells) the nearest directory has it, INFERRED as well; a tie stays unbound.
+A base class outside the scan is taken to declare no type of that name, but it
+may well declare the function that is called. INFERRED is also a call through an
+object, whose class may be derived from the declared one. Of several modules or
+files with the wanted name (vendored copies, technology cells) the nearest
+directory has it, INFERRED as well; a tie stays unbound.
 """
 from __future__ import annotations
 
@@ -32,6 +34,10 @@ from graphify.rcfile import effective_suffix
 SYSTEMVERILOG_SUFFIXES = frozenset({".v", ".vh", ".sv", ".svh"})
 _UNITS = frozenset({"module", "interface", "program", "checker", "primitive"})
 _TYPES = frozenset({"class", "typedef", "covergroup"})
+_CALLABLES = frozenset({"function", "task", "property", "sequence"})
+_CONSTRUCTORS = frozenset({"constructor"})
+# What randomize() runs of the object, before and after it chooses the values (18.6.2).
+RANDOMIZE_HOOKS = ("pre_randomize", "post_randomize")
 
 
 @dataclass(frozen=True, eq=False)
@@ -48,8 +54,8 @@ class _Use:
 # same name closer by.
 _Found = tuple[tuple[_Use, ...], bool]
 
-# A type parameter hides a class of its name, also when nothing shows what it
-# stands for.
+# What the scan does not show: the type that a type parameter stands for, or the
+# method that a macro declares. It hides others of the same name all the same.
 _UNKNOWN = _Use("")
 
 # What a name means at some place in the source.
@@ -204,6 +210,17 @@ class _Design(Places):
         owner = self.owner.get(scope)
         return [owner] if owner else self.included_by.get(scope, [])
 
+    def class_around(self, scope: str) -> str | None:
+        """The class whose method ``scope`` is, the ``this`` of its calls."""
+        seen: set[str] = set()
+        while _kind(self.nodes.get(scope)) != "class":
+            around = self.around(scope)
+            if len(around) != 1 or scope in seen:
+                return None
+            seen.add(scope)
+            scope = around[0]
+        return scope
+
     def own(self, scope: str) -> _Use:
         """``scope`` as its own text sees it, where a type parameter has only
         its default to go by."""
@@ -276,6 +293,8 @@ class _Design(Places):
                 return found or (_UNKNOWN,), certain
             if nids := self.declared(name, current.nid, kinds, is_inside):
                 return tuple(_Use(nid, current.types) for nid in nids), place <= gap
+            if name in self.facts.get(current.nid, {}).get("macro_methods", ()):
+                return (_UNKNOWN,), place <= gap
         return (), gap == len(classes)
 
     def visible(self, name: str, scope: str, kinds: frozenset[str]) -> _Found:
@@ -438,6 +457,92 @@ class _Design(Places):
                     found[nid] = others[0]
         return found
 
+    # -- calls ---------------------------------------------------------------
+
+    def field(self, step: str, owners: tuple[_Use, ...], certain: bool, start: int = 0) -> _Found:
+        """The class of the field ``step``, such as ``cfg`` or ``agents[]``."""
+        name, found = step.partition("[")[0], []
+        for owner in owners:
+            declared, place, sure = self.field_type(name, owner, start)
+            certain = certain and sure
+            text = declared.removesuffix(step[len(name):])
+            if text and not text.endswith("[]"):  # else a method of the array itself
+                classes, sure = self.real(*self.find_type(text, partial(self.inside, owner, place)))
+                found, certain = [*found, *classes], certain and sure
+        return tuple(found), certain
+
+    def field_type(self, name: str, owner: _Use, start: int = 0) -> tuple[str, int, bool]:
+        """What the nearest class of a lineage declares the field ``name`` with,
+        the place of that class, and whether that is certain."""
+        classes, gap = self.lineage(owner)
+        for place, current in enumerate(classes[start:], start):
+            for part in self.whole(current.nid):
+                if (declared := self.facts.get(part, {}).get("fields", {}).get(name)) is not None:
+                    return declared, place, place <= gap
+        return "", len(classes), gap == len(classes)
+
+    def scope_of(self, call: dict, this: _Use | None = None, place: int = 0) -> _Lookup:
+        """What the types in a call mean, see ``receiver``."""
+        if place and this:
+            return partial(self.inside, this, place)
+        return partial(self.visible, scope=call["caller_nid"], kinds=_TYPES)
+
+    def receiver(self, call: dict, this: _Use | None = None, place: int = 0) -> _Found:
+        """The class, interface or package that a call names a member of.
+
+        ``this`` is the class of the object that makes the call. It may have
+        inherited the method from the class at ``place`` of its lineage."""
+        if "sv_type" in call:
+            found, certain = self.real(*self.find_type(call["sv_type"], self.scope_of(call, this, place)))
+            if not found:
+                found = tuple(map(_Use, self.units.get((True, call["sv_type"]), ())))
+            place = 0
+        else:
+            if this is None and (around := self.class_around(call["caller_nid"])):
+                this = self.own(around)
+            found, certain = ((this,) if this else ()), True
+            if call["sv_call"] == "super" and this:
+                classes, gap = self.lineage(this)
+                found, certain, place = tuple(classes[place + 1:place + 2]), gap > place, 0
+        for step in call.get("sv_fields", ()):
+            found, certain = self.field(step, found, certain, place)
+            place = 0
+        return found, certain
+
+    def reached(self, call: dict) -> Iterator[tuple[str, _Found]]:
+        """The relation a call stands for, and what it reaches."""
+        if call["callee"] != "randomize":
+            yield self.callee(call)
+            return
+        for name in RANDOMIZE_HOOKS:
+            relation, (found, _) = self.callee({**call, "callee": name})
+            yield relation, (found, False)
+
+    def callee(self, call: dict) -> tuple[str, _Found]:
+        name = call["callee"]
+        if call["sv_call"] == "bare":
+            return "calls", self.visible(name, call["caller_nid"], _CALLABLES)
+        created = name == "new"
+        owners, certain = self.receiver(call)
+        found, sure = ((), certain) if created else self.members_of(owners, name, _CALLABLES, certain)
+        found = tuple(use for use in found if use.nid)
+        if name == "sample" and not found:
+            found = tuple(use for use in owners if _kind(self.nodes.get(use.nid)) == "covergroup")
+        if found or not created and call["sv_call"] != "static":
+            # An object may be of a derived class that overrides the method.
+            is_object = bool(call.get("sv_fields")) or "sv_type" in call and call["sv_call"] == "member"
+            is_class = any(_kind(self.nodes.get(use.nid)) == "class" for use in owners)
+            return "calls", (found, sure and not (is_object and is_class))
+        # The class itself: it is created, or a macro declares the method, as in
+        # `drv::get_type()`, and the class is named here.
+        classes = tuple(use for use in owners if _kind(self.nodes.get(use.nid)) == "class")
+        return "calls" if created else "references", (classes, sure)
+
+    def runs(self, nid: str, caller: str) -> str:
+        """What a call that leads to ``nid`` runs. One that leads to a class creates an object
+        of it, which runs the ``new()`` that the class declares, if any."""
+        return next((own for own in self.declared("new", nid, _CONSTRUCTORS, True) if own != caller), nid)
+
     def meaning(self, edge: dict, end: str) -> tuple[str | None, float]:
         """The declaration that the stub at one end of ``edge`` stands for, and
         ``""`` for a name that is no type of this design."""
@@ -488,7 +593,7 @@ def included_methods(design: _Design, edges: Iterable[dict]) -> Iterable[dict]:
 
 def resolve_systemverilog(per_file: list, all_nodes: list[dict], all_edges: list[dict],
                           file_nodes: Iterable[dict], root: Path) -> None:
-    """Bind the stubs of names that another file declares.
+    """Bind the stubs of names that another file declares, and add the calls.
     ``file_nodes`` may hold more than the file nodes of the scan."""
     design = _Design(all_nodes, all_edges, file_nodes, root)
     # Those of other languages may be many, and none of them leads to a stub of these.
@@ -542,3 +647,37 @@ def resolve_systemverilog(per_file: list, all_nodes: list[dict], all_edges: list
                     edge.update(confidence="INFERRED", confidence_score=score)
 
     all_edges.extend(included_methods(design, references))
+
+    # One edge per call site: the build folds repeats into `also_seen`.
+    sites: set[tuple[str, ...]] = set()
+    calls: list[dict] = []
+    ordinary: set[tuple[str, str]] = set()
+    for result in per_file:
+        for call in result.get("raw_calls") or ():
+            if "sv_call" not in call:
+                continue
+            for relation, (found, certain) in design.reached(call):
+                target, score = design.pick(found, certain, str(call["source_file"]))
+                if target is None or target == call["caller_nid"]:
+                    continue
+                if relation == "calls":
+                    target = design.runs(target, call["caller_nid"])
+                if call["sv_call"] != "super" or call.get("sv_fields"):  # `super.cfg.load()` is a call on cfg
+                    ordinary.add((call["caller_nid"], target))
+                site = (call["caller_nid"], target, relation, call["source_file"], call["source_location"])
+                if site in sites:
+                    continue
+                sites.add(site)
+                calls.append({
+                    "source": call["caller_nid"], "target": target, "relation": relation,
+                    "context": "call" if relation == "calls" else "type",
+                    "confidence": "EXTRACTED" if score == 1 else "INFERRED", "confidence_score": score,
+                    "source_file": call["source_file"], "source_location": call["source_location"],
+                    "weight": 1.0,
+                })
+    # `super.f()` never runs an override of f. The build keeps one context for a
+    # pair of nodes, so this has to hold for all the calls between them.
+    for edge in calls:
+        if (edge["source"], edge["target"]) not in ordinary:
+            edge["context"] = "super_call"
+    all_edges.extend(calls)

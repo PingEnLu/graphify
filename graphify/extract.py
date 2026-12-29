@@ -16103,6 +16103,11 @@ def extract(
         # would link `PERFORM INIT` to any program's INIT paragraph.
         if rc.get("cobol_perform"):
             continue
+        # A SystemVerilog name means what its class, package and imports say.
+        # resolve_systemverilog bound those. A corpus-wide name match would
+        # link every `get_name()` to the one class that declares it.
+        if rc.get("sv_call"):
+            continue
         # A Go predeclared function is never a cross-file call: the extractor
         # already drops bare `append(s, x)` (extractors/go.py), so this is the
         # backstop for Go raw_calls minted on any other path. Language-gated
