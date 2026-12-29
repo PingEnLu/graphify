@@ -544,6 +544,37 @@ def disambiguate_ambiguous_candidates(
 GRAPHIFY_OUT_NAME = os.path.basename(os.path.normpath(GRAPHIFY_OUT))
 
 
+# From a type to those whose members it has as well.
+BASE_RELATIONS = frozenset({"inherits", "extends", "implements", "mixes_in", "embeds"})
+
+
+def nearest_declaring(cls: str, bases, declares) -> list[str]:
+    """The base types that *cls* has a member from: the first one that declares it, on every line of base types.
+
+    ``bases(nid, relations)`` gives the base types of a type, ``declares(nid)`` says whether
+    it declares the member. An interface counts only if no class does, and a base type of
+    another hit does not count, since the member is overridden there. What is left of
+    several hits depends on the language, so all of them are returned.
+    """
+    def walk(start: str, relations: frozenset[str], stop: bool) -> list[str]:
+        todo, seen = [start], {start}
+        for nid in todo:
+            if stop and nid != start and declares(nid):
+                continue
+            for base in bases(nid, relations):
+                if base not in seen:
+                    seen.add(base)
+                    todo.append(base)
+        return todo[1:]
+
+    for relations in (BASE_RELATIONS - {"implements"}, BASE_RELATIONS):
+        hits = [nid for nid in walk(cls, relations, True) if declares(nid)]
+        if hits:
+            overridden = {base for nid in hits for base in walk(nid, BASE_RELATIONS, False)}
+            return [nid for nid in hits if nid not in overridden]
+    return []
+
+
 def out_path(*parts: str) -> Path:
     """A path inside the configured output dir, e.g. ``out_path("cache")``.
 

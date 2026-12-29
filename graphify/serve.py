@@ -14,7 +14,7 @@ import threading
 from typing import NamedTuple
 import networkx as nx
 from networkx.readwrite import json_graph
-from graphify.paths import consumed, read_graph_json
+from graphify.paths import consumed, nearest_declaring, read_graph_json
 from graphify.security import sanitize_label, check_graph_file_size_cap, _CONTROL_CHAR_RE
 from graphify.build import _CONFIDENCE_RANK, edge_datas, edge_evidence, has_parallel_links
 from graphify.paths import default_graph_json as _default_graph_json, _is_test_path
@@ -2307,13 +2307,19 @@ def _named_nodes(G: nx.Graph, name: str) -> list[str]:
 
 
 def _membership_neighbors(G: nx.Graph, nid: str, *, members: bool) -> list[str]:
-    """The members of *nid* (``members=True``) or the nodes that own it.
+    """The members of *nid* (``members=True``) or the nodes that own it."""
+    return _linked_nodes(G, nid, _TYPE_MEMBER_RELATIONS, targets=members)
+
+
+def _linked_nodes(G: nx.Graph, nid: str, relations: frozenset[str], *, targets: bool) -> list[str]:
+    """What an edge with one of *relations* leads to from *nid* (``targets=True``),
+    or where such an edge into *nid* comes from.
 
     Direction comes from the edge's `_src`/`_tgt` markers (#2309, and the CLI
     loaders that read a graph undirected stamp them on every link), else from
     the stored arc of a directed graph. An undirected edge without markers says
-    nothing about which end owns the other, so it is skipped: counting it both
-    ways would let a member pose as its type's owner.
+    nothing about which end is which, so it is skipped: counting it both ways
+    would let a member pose as its type's owner.
     """
     if isinstance(G, nx.DiGraph):
         edges = list(G.out_edges(nid, data=True)) + list(G.in_edges(nid, data=True))
@@ -2321,17 +2327,17 @@ def _membership_neighbors(G: nx.Graph, nid: str, *, members: bool) -> list[str]:
         edges = list(G.edges(nid, data=True))
     found: dict[str, None] = {}
     for u, v, d in edges:
-        if d.get("relation") not in _TYPE_MEMBER_RELATIONS:
+        if d.get("relation") not in relations:
             continue
         if "_src" in d and "_tgt" in d:
-            owner, member = d["_src"], d["_tgt"]
+            source, target = d["_src"], d["_tgt"]
         elif isinstance(G, nx.DiGraph):
-            owner, member = u, v
+            source, target = u, v
         else:
             continue
-        if (owner if members else member) != nid:
+        if (source if targets else target) != nid:
             continue
-        other = member if members else owner
+        other = target if targets else source
         if other != nid:
             found.setdefault(other)
     return list(found)
@@ -2360,7 +2366,8 @@ def _members_named(G: nx.Graph, owners: list[str], member: str) -> list[str]:
     hits: dict[str, None] = {}
     for owner in owners:
         for nid in _membership_neighbors(G, owner, members=True):
-            if _symbol_name(G.nodes[nid]) == member:
+            # A label may have the class in front, as with `Base.Run()` in C#.
+            if _symbol_name(G.nodes[nid]).rpartition(".")[2] == member:
                 hits.setdefault(nid)
     return list(hits)
 
@@ -2388,13 +2395,19 @@ def _resolve_qualified_member(G: nx.Graph, label: str) -> list[str]:
     even when a `Config` type declares a `Json` member, so it resolves nothing.
     A namespace qualifier (`Acme.Io.Type.Member`) matches nothing either: the
     file, not the namespace node, owns the type, so only enclosing types can
-    qualify it.
+    qualify it. A type also has the members of the types it derives from.
     """
     split = _split_qualified_member(label)
     if not split or _names_source_file(G, label):
         return []
     qualifiers, member = split
-    return _members_named(G, _qualified_member_owners(G, qualifiers), member)
+    types = [nid for nid in _named_nodes(G, qualifiers[-1]) if _enclosed_by(G, nid, qualifiers[:-1])]
+    if own := _members_named(G, types, member):
+        return own
+    bases = [base for nid in types for base in nearest_declaring(
+        nid, lambda nid, relations: _linked_nodes(G, nid, relations, targets=True),
+        lambda nid: bool(_members_named(G, [nid], member)))]
+    return _members_named(G, bases, member)
 
 
 def _no_member_match_message(G: nx.Graph, label: str) -> str | None:

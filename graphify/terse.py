@@ -214,13 +214,41 @@ def _parse_name(name: str) -> tuple[str | None, str]:
     return None, name
 
 
-def resolve(graph: TerseGraph, name: str) -> list[dict]:
+def _inherited(graph: TerseGraph, classes: list[str], member: str) -> list[tuple[str, dict]]:
+    """(base class, its member) for each member of that name that ``classes`` get from one."""
+    from graphify.paths import BASE_RELATIONS, nearest_declaring
+
+    members: dict[str, list[dict]] = {}
+    bases: dict[str, list[tuple[str, str]]] = {}
+    for e in graph.links:
+        if e.get("relation") in ("method", "contains", "defines"):
+            node = graph.nodes.get(graph.edge_tgt(e), {})
+            if _simple(_symbol_of_label(node.get("label") or "")) == member:
+                members.setdefault(graph.edge_src(e), []).append(node)
+        elif e.get("relation") in BASE_RELATIONS:
+            bases.setdefault(graph.edge_src(e), []).append((graph.edge_tgt(e), e["relation"]))
+    if any(cls in members for cls in classes):
+        return []
+
+    def bases_of(nid: str, relations: frozenset[str]) -> list[str]:
+        return [base for base, relation in bases.get(nid, ()) if relation in relations]
+
+    hits = [base for cls in classes
+            for base in nearest_declaring(cls, bases_of, members.__contains__)]
+    return [(_symbol_of_label(graph.nodes.get(base, {}).get("label") or base), node)
+            for base in dict.fromkeys(hits) for node in members[base]]
+
+
+def resolve(graph: TerseGraph, name: str, err=None) -> list[dict]:
     """Every definition node matching ``name``.
 
     Matching strips a trailing ``()``; supports ``Class.method`` (the label's
     dotted tail must match) and ``FILE:NAME`` (the node's source file basename or
     stem must match ``FILE``). A bare name matches on the final dotted component
     so ``resolve`` finds both ``resolve()`` and ``Foo.resolve()``.
+
+    A class also has the methods of its base classes. For one of these a note on
+    ``err`` says which class declares it.
     """
     file_filter, sym = _parse_name(name)
     sym = _symbol_of_label(sym)
@@ -274,6 +302,14 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
             if bn not in file_filter_norm and bn.rsplit(".", 1)[0] not in file_filter_norm:
                 continue
         matches.append(node)
+
+    if not matches and sym_has_dot:
+        classes = resolve(graph, name.strip().removesuffix("()").rpartition(".")[0])
+        inherited = _inherited(graph, [str(cls.get("id")) for cls in classes], sym_simple)
+        matches = [node for _base, node in inherited]
+        for note in sorted({f"{str(node.get('label')).rpartition('.')[2]} from {base}"
+                            for base, node in inherited}) if err else ():
+            print(f"note: {class_part} inherits {note}", file=err)
 
     # Collapse exact duplicate (id) nodes and give a byte-stable order.
     seen: set[str] = set()
@@ -437,7 +473,7 @@ def _run_rg(
 # Commands
 # ---------------------------------------------------------------------------
 def cmd_def(graph: TerseGraph, name: str, out, err) -> int:
-    nodes = resolve(graph, name)
+    nodes = resolve(graph, name, err)
     if not nodes:
         code = _not_found(err, name)
         if graph.partial_files:
@@ -462,7 +498,7 @@ def cmd_def(graph: TerseGraph, name: str, out, err) -> int:
 
 
 def _resolve_one(graph: TerseGraph, name: str, out, err) -> "dict | int":
-    nodes = resolve(graph, name)
+    nodes = resolve(graph, name, err)
     if not nodes:
         return _not_found(err, name)
     if len(nodes) > 1:
@@ -632,8 +668,8 @@ def cmd_callees(graph: TerseGraph, name: str, out, err) -> int:
 def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
     from collections import deque
 
-    starts = resolve(graph, from_name)
-    goals = resolve(graph, to_name)
+    starts = resolve(graph, from_name, err)
+    goals = resolve(graph, to_name, err)
     if not starts:
         return _not_found(err, from_name)
     if not goals:
