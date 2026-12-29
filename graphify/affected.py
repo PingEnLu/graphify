@@ -9,6 +9,7 @@ import unicodedata
 import networkx as nx
 
 from graphify.build import edge_lines
+from graphify.paths import is_constructor
 
 
 DEFAULT_AFFECTED_RELATIONS = (
@@ -314,6 +315,45 @@ def _overridden_members(
     return found
 
 
+def _classes_of(graph: nx.DiGraph, member: str) -> list[str]:
+    return [str(s) for s, _t, d in graph.in_edges(member, data=True) if d.get("relation") == "method"]
+
+
+def _calls_by_class(graph: nx.DiGraph, constructor: str) -> dict[tuple[str, bool], list[tuple]]:
+    """The edges to a constructor by the class of the caller, and by whether the caller is a
+    constructor of another class than this one."""
+    metadata = graph.nodes[constructor].get("metadata")
+    if isinstance(metadata, dict) and metadata.get("kind") == "constructor":
+        return {}  # C# and VB.NET: `new` names the class that it builds
+    calls: dict[tuple[str, bool], list[tuple]] = {}
+    own = _classes_of(graph, constructor)
+    for edge in graph.in_edges(constructor, data=True):
+        for cls in _classes_of(graph, edge[0]):
+            is_other = cls not in own and is_constructor(graph.nodes[edge[0]])
+            calls.setdefault((cls, is_other), []).append(edge)
+    return calls
+
+
+def _callers_of_own_constructor(
+    graph: nx.DiGraph, node: str, supertype_cache: dict[str, list[str]],
+) -> list[tuple[str, bool]]:
+    """Where a call of a base constructor may run ``node``, the constructor of a subclass, as
+    keys of :func:`_calls_by_class`: in a class above (`self.__init__()`, `new this.constructor()`,
+    `self.init()` of Swift), and in the constructor of a sibling (`super().__init__()`) if some
+    class derives from both."""
+    below = _classes_of(graph, node)
+    above = dict.fromkeys(base for cls in below for base in _supertypes(graph, cls, supertype_cache))
+    known = set(below)
+    for cls in below:  # grows
+        for sub, _t, data in graph.in_edges(cls, data=True):
+            if data.get("relation") in _SUPERTYPE_RELATIONS and sub not in known:
+                known.add(sub)
+                below.append(str(sub))
+    beside = dict.fromkeys(base for cls in below for base in _supertypes(graph, cls, supertype_cache)
+                           if base not in above and base not in known)
+    return [(cls, False) for cls in above] + [(cls, True) for cls in beside]
+
+
 _JAVA_PRIMITIVES = frozenset(
     {"boolean", "byte", "char", "short", "int", "long", "float", "double"}
 )
@@ -426,6 +466,7 @@ def affected_nodes(
     # Overridden members walked without being reported; one that a real edge
     # also reaches (an overload calling the abstract one) is reported then.
     stepping_stones: set[str] = set()
+    constructor_calls: dict[str, dict[tuple[str, bool], list[tuple]]] = {}
     while queue:
         current, current_depth = queue.popleft()
         if current_depth >= depth:
@@ -435,16 +476,25 @@ def affected_nodes(
         # member itself did not change: like the seed's members above, it is a
         # stepping stone, not a hit. Needs edge direction, so directed graphs only
         # (MultiDiGraph, what load_graph returns, is a DiGraph subclass).
+        own_constructor: list[tuple] = []
+        callers: list[tuple[str, bool]] | None = None
         if isinstance(graph, nx.DiGraph):
             for overridden in _overridden_members(graph, current, supertype_cache, base_member_cache):
-                if overridden not in seen:
+                if is_constructor(graph.nodes[overridden]):
+                    # `Base("x")` does not run the constructor of a subclass.
+                    if callers is None:
+                        callers = _callers_of_own_constructor(graph, current, supertype_cache)
+                    if overridden not in constructor_calls:
+                        constructor_calls[overridden] = _calls_by_class(graph, overridden)
+                    own_constructor += [edge for key in callers for edge in constructor_calls[overridden].get(key, ())]
+                elif overridden not in seen:
                     seen.add(overridden)
                     stepping_stones.add(overridden)
                     # front of the queue: same depth as `current`, so it must be
                     # walked before the deeper nodes already queued
                     queue.appendleft((overridden, current_depth))
         if hasattr(graph, "in_edges"):
-            incoming = graph.in_edges(current, data=True)
+            incoming = [*graph.in_edges(current, data=True), *own_constructor]
         else:
             incoming = []
             for _, neighbor, data in graph.edges(current, data=True):
