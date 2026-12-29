@@ -402,6 +402,36 @@ endclass
     } == reached
 
 
+@pytest.mark.parametrize("statement, reached", [
+    ("cfg::get().load();", {"cfg.get": 1.0, "cfg.load": 0.85}),
+    ("p::cfg::get().load();", {"cfg.get": 1.0, "cfg.load": 0.85}),
+    ("late::get().load();", {"cfg.get": 1.0, "cfg.load": 0.85}),  # inherited
+    ("hub::get().load();", {"hub.get": 1.0, "cfg.load": 0.85}),  # it returns another class,
+    ("hub::get().route();", {"hub.get": 1.0}),  # which has no route()
+    ("only #(cfg)::get().load();", {"only.get": 1.0, "cfg.load": 0.85}),
+    ("vendor::get().load();", {}),
+    ("hub::get_type().create_part(3);", {"hub.get_type": 1.0}),  # not what the UVM macros declare
+])
+def test_what_a_getter_returns(tmp_path, statement, reached):
+    result = _extract(tmp_path, {**LIBRARY, "drv.svh": f"""\
+class late extends cfg; endclass
+class hub;
+  static function cfg get(); endfunction
+  static function cfg get_type(); endfunction
+  function void route(); endfunction
+endclass
+class only #(type T = int); static function T get(); endfunction endclass
+class drv;
+  function void run();
+    {statement}
+  endfunction
+endclass
+"""})
+    names = _names(result)
+    assert {names[e["target"]]: e["confidence_score"] for e in result["edges"]
+            if names[e["source"]] == "drv.run" and e["relation"] == "calls"} == reached
+
+
 HIDING = """\
 class pkt; function bit ok(); endfunction endclass
 class raw; function bit ok(); endfunction endclass

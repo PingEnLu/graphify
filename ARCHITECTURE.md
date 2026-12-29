@@ -644,7 +644,52 @@ on their way (`m_env.agents[0].cfg.reset()`). On an object they are `INFERRED` w
 its class may be derived from the declared one. So is a call that leaves a class with a
 base class outside the scan, which may declare that function too. `super.f()` has the
 context `super_call`, since it never runs an override of `f`. `randomize()` runs
-`pre_randomize()` and `post_randomize()`. What a function returns is not followed.
+`pre_randomize()` and `post_randomize()`. What a function returns is not followed, except
+that of `X::get()`.
+
+In a UVM testbench the library joins what no call or instance in the source joins, so the
+arguments of its calls are read; `graphify/uvm_resolution.py` starts with the list. It
+does nothing if the scan names nothing of UVM. `instantiates` leads from a class to the
+components it creates, through the factory, `new(name, parent)` or `run_test()`, with
+their UVM names in `instance`, and from a register block to its registers and blocks.
+`connects_to` leads from the class that owns a port to the one that owns the other end,
+with the context `pull` if items are fetched that way. `overrides` leads from the method
+that sets a factory override to the class it replaces, `reads_from` and `writes_to` to
+registers and to entries of the configuration database, and `calls` also to the `body()`
+that a started sequence runs, with the context `start` to its class if that inherits
+`body()`, and with `port` to the `write()` that an analysis port reaches. What the library
+does with the class that is named has 0.95, what an object of a derived class may do in
+another way 0.85, and a component that an override puts in the place of another one 0.75.
+
+An entry of the UVM configuration database is a node without a file, such as `config_db
+vif (virtual bus_if)`, in which all who write or read that name with that type meet. The
+instance path given to `set()` is ignored, and so are the parameter values of the type:
+not every writer of an entry feeds every reader. A name may be a string constant, but no
+parameter that an instance may override. Who names an entry `$sformatf("vif%0d", i)` is
+joined to `vif0` and `vif1` as well, with 0.85.
+
+A register model has a class for each register of the hardware: in `ral.ctrl.en.set(1)`,
+`ral` is the model, `ctrl` a register and `en` a field of it. That class tells a register from
+the others, so the model has to be among the scanned files. Many projects generate it when
+they build. An access to a field is one to its register. `csr_wr(ral.ctrl, 1)` hands the
+register to a call that may do anything with it. That is `references` with the context
+`argument`; if the method accesses the register itself as well, it is one more place of that
+`reads_from` or `writes_to`. `argument_of` names the task, function or macro. Of a plain name,
+as in `csr_wr(m_reg, 1)`, nothing is recorded, since most of them are data.
+
+UVM calls that are not followed: those on a register that a local `uvm_reg` or
+`get_reg_by_name()` stands for, put, get and transport imps, who takes the items out of a
+`uvm_tlm_analysis_fifo` (the link ends at the class that holds it), `uvm_event_pool`, the
+registration of callback objects, the entries that `super.build_phase()` reads for the
+`uvm_field_*` macros, and any of the calls above inside a macro of the project. Nor is a
+name guessed that the code does not spell out where it is used: one from a function such as
+`get_name()`, from a field, an argument or an array, or from the command line, which often
+names the test. A generic class has the parts that the defaults of its type parameters name;
+what `agent #(fast_driver)` has instead is seen only in a class derived from it. Where a
+class is overridden with more than 10 others, those who create it get no edges to them,
+except a class that overrides what its own base class creates. The build keeps one relation
+for two nodes: of a method that reads and writes the same register or entry, `writes_to` is
+left, and of a class that creates a component and connects its own port to it, `instantiates`.
 
 Graphs built before these rules keep the old nodes and edges of unchanged Verilog files:
 rebuild them with `graphify extract . --code-only --force`.

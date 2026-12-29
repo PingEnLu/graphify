@@ -89,6 +89,18 @@ _UVM_DECLARES = {
     re.compile(r"\w*(?<!_field)(?<!_param)_utils(_begin)?|uvm_type_name_decl"): ("get_type_name", "type_name"),
 }
 
+# Calls and macros by which a UVM testbench creates its parts and ties them
+# together. graphify.uvm_resolution needs them with their arguments.
+_UVM_CALLS = {
+    how: re.compile(pattern) for how, pattern in {
+        "static": r"create|set|get|exists|wait_modified|(read|write)_by_name|set_(type|inst)_override",
+        "member": r"connect|start|run_test|set_sequencer|(create|set)_\w+_by_(type|name)|set_(type|inst)_override",
+        "bare": r"run_test|create_(object|component)|set_(type|inst)_override(_by_type)?|[sg]et_config_\w+",
+        "macro": r"uvm_(do|create|send|rand_send)(_\w+)?",
+    }.items()
+}
+_UVM_PORT = re.compile(r"(uvm_pkg::)?uvm_\w+_port\b")
+_FIELD = re.compile(rb"[\w\]]\s*\.\s*[a-zA-Z_]")  # `ral.ctrl`, but neither `.ptr(x)` nor `1.5`
 _SV_ASSERTED = re.compile(rb"\b(?:property|sequence)\s+(\w+)")
 
 
@@ -97,6 +109,9 @@ _SV_ASSERTED = re.compile(rb"\b(?:property|sequence)\s+(\w+)")
 _SV_QUIET = rb'//[^\n]*|/\*.*?(?:\*/|\Z)'
 _SV_STRING = rb'"(?:\\.|[^"\\\n])*"?'
 _SV_INCLUDE = rb'`include\s*(?:"[^"\n]*"|<[^>\n]*>)'
+# A design without UVM may well have a `connect()` and a `start()` of its own. A
+# comment may name anything.
+_UVM_NAME = re.compile(_SV_QUIET + rb"|\b(uvm_\w|type_id\s*::)", re.S)
 # An `include in a list of ports, parameters or connections, and a list that ends
 # with a comma.
 _SV_LIST_INCLUDE = re.compile(
@@ -257,6 +272,14 @@ def _type_text(node: Node | None, source: bytes) -> str:
         "class_type", "class_scope", "parameter_value_assignment", "::", *_SV_IDENTIFIERS)], source).removesuffix("::")
 
 
+def _arguments(call: Node | None) -> Node | None:
+    """The list of what a call or a macro is given. ``find``, ``exists`` and the
+    like have a node of their own around it."""
+    while call is not None and (arguments := _child(call, "list_of_arguments", "list_of_actual_arguments")) is None:
+        call = next((child for child in call.children if child.type.endswith(("_call", "method_call_body"))), None)
+    return arguments if call is not None else None
+
+
 def _type_refs(node: Node | None, source: bytes) -> Iterator[tuple[str, Node, bool]]:
     """``(name, node, is type argument)`` for every type a type node mentions."""
     stack = [node] if node is not None else []
@@ -306,6 +329,8 @@ class _Scope:
     # for every array dimension: "pkg::fifo#(item)[]". "" has no members to
     # call: a built-in type, or a name with two declarations that disagree.
     variables: dict[str, str] = field(default_factory=dict)
+    # String constant, variable or argument -> its text, "" if it may have another one.
+    texts: dict[str, str] = field(default_factory=dict)
     # A module or class without its own end keyword. The parser gave up in it, or
     # the `ifdef and the `else variant of its header share one body. The next one
     # is not declared inside, though the parser sees it there.
@@ -313,6 +338,9 @@ class _Scope:
     # Another file may declare a name here: a base class, an imported package or
     # an included file. It goes before what this file declares further out.
     is_open: bool = False
+    # An instance may override a `parameter` in the body of a module that has no
+    # `#(...)` list for them (IEEE 1800-2017, 6.20.1).
+    has_open_parameters: bool = False
 
     def outwards(self) -> Iterator["_Scope"]:
         scope: _Scope | None = self
@@ -378,6 +406,7 @@ class _SvFile:
             "sequence_expr": self.visit_sequence,
             "text_macro_usage": self.visit_macro,
             "class_new": self.visit_new,
+            "operator_assignment": self.visit_assignment,
             "package_scope": self.visit_package_scope,
             "loop_variables": self.visit_loop_variables,
             "ERROR": self.visit_error,
@@ -504,13 +533,25 @@ class _SvFile:
             if target != source:
                 self.add_edge(source, target, relation, line, context, **extra)
         for call, receiver, scope in self.calls:
-            if not receiver or self.type_receiver(call, receiver, scope):
+            if receiver and not self.type_receiver(call, receiver, scope):
+                call["sv_call"] = "builtin"
+            if call["sv_call"] != "builtin" or "sv_handed" in call:  # `queue.push_back(ral.ctrl)`
                 self.raw_calls.append(call)
+            passed = "(" + ",".join(call.get("sv_handed", ()))
+            if local := self.local_types(call.get("sv_arguments", passed), scope):
+                call["sv_locals"] = local
+            if "sv_arguments" in call:
+                call["sv_arguments"] = self.with_text(call["sv_arguments"], scope)
         for nid, scope in self.scopes.items():
             if scope.kind in ("class", "interface", "file") and scope.variables:
                 self.facts(nid)["fields"] = scope.variables
             if any(default is not None for default in scope.type_params.values()):
                 self.facts(nid)["type_params"] = scope.type_params
+            # A field whose text is not known hides a constant around its class.
+            if texts := {name: text for name, text in scope.texts.items() if text or scope.kind == "class"}:
+                self.facts(nid)["texts"] = texts
+        if any(name[1] for name in _UVM_NAME.finditer(self.source)):
+            self.facts(self.root.nid)["names_uvm"] = True
 
     def type_receiver(self, call: dict, receiver: list[str], scope: _Scope) -> bool:
         """Start a member call from the declared type of its variable. False for
@@ -533,6 +574,24 @@ class _SvFile:
             return False
         call["sv_fields"] = receiver  # a field of the class that includes this file, if one does
         return True
+
+    def local_types(self, arguments: str, scope: _Scope) -> dict[str, str]:
+        """The types of the variables of a method that its call passes on."""
+        local = list(takewhile(lambda around: around.kind != "class", scope.outwards()))
+        return {name: declared for name in re.findall(r"[(,](\w+)", arguments)
+                for around in reversed(local) if (declared := around.variables.get(name))}
+
+    def with_text(self, arguments: str, scope: _Scope) -> str:
+        """``("agent_0",this)`` for ``string name = "agent_0"; create(name, this)``."""
+        # A block in a method has a scope of its own.
+        blocks = list(takewhile(lambda around: around.nid == scope.nid, scope.outwards()))
+
+        def text(argument: re.Match[str]) -> str:
+            name = argument[0]
+            return next((block.texts[name] for block in blocks if name in block.texts), name) or '""'
+
+        # A whole argument, or either name in `is_main ? name : pkg::NAME`.
+        return re.sub(r'"(?:\\.|[^"\\])*"|(?:(?<=[(,?])|(?<=[^:]:))\w+(?=[,)]|:(?!:))', text, arguments)
 
     # -- walking -------------------------------------------------------------
 
@@ -606,7 +665,9 @@ class _SvFile:
         while scope.is_unclosed and scope.outer is not None:
             scope = scope.outer
         inner = self.open_scope(self.declare(name, kind, scope, _line(node)), kind, scope)
-        inner.type_params |= self.type_params(_child(header, "parameter_port_list"))
+        parameters = _child(header, "parameter_port_list")
+        inner.type_params |= self.type_params(parameters)
+        inner.has_open_parameters = parameters is None and kind in ("module", "interface", "program")
         return inner
 
     def type_params(self, ports: Node | None) -> dict[str, str | None]:
@@ -722,19 +783,23 @@ class _SvFile:
         self.refer_types(nid, returned, "return_type", inner)
         if type_name := _type_text(returned, self.source):
             inner.add_variable(name, type_name)  # `get = new;` sets the result of get()
+            if is_method and name == "get":
+                owner.add_variable("get()", type_name)  # the object that `cfg::get().f()` is a call on
         self.visit_children(node, inner)
         if (base := _child(node, "super")) is not None:
             self.add_call(base, "super", "new", inner)
 
     def visit_arguments(self, ports: Node, inner: _Scope) -> None:
-        type_name = ""
+        declared = None
         for item in ports.children:
             item = _child(item, "tf_port_item") or item
             # In `(packet a, b)`, b has the type written for a.
             if _child(item, "data_type_or_implicit", "tf_port_direction") is not None:
-                type_name = _type_text(_declared_type(item), self.source)
+                declared = _declared_type(item)
             self.refer_types(inner.nid, _declared_type(item), "parameter_type", inner)
-            self.declare_variable(item, type_name, inner)
+            self.declare_variable(item, _type_text(declared, self.source), inner)
+            if self.is_string(declared):
+                self.note_text(item, None, inner)
             self.visit_children(item, inner)
 
     def declare_variable(self, node: Node, type_name: str, scope: _Scope) -> None:
@@ -755,11 +820,24 @@ class _SvFile:
         elif scope.kind not in _SV_CALLABLES.values():
             self.refer_types(scope.nid, declared, "field", scope)
         names = _child(node, *_SV_NAME_LISTS)
+        is_constant = scope.kind != "class" or _child(node, "const")
         for item in names.children if names is not None else [node]:
             self.declare_variable(item, type_name, scope)
+            if self.is_string(declared):
+                self.note_text(item, _child(item, "expression", "constant_expression") if is_constant else None, scope)
             if (created := _child(item, "class_new")) is not None:
                 self.add_new(created, type_name, [], scope)
         self.visit_children(node, scope)
+
+    def is_string(self, declared: Node | None) -> bool:
+        return declared is not None and _text([declared], self.source) == "string"
+
+    def note_text(self, node: Node, value: Node | None, scope: _Scope) -> None:
+        """UVM names its components and settings with strings."""
+        name = _ident(node if node.type in _SV_IDENTIFIERS else _child(node, *_SV_IDENTIFIERS), self.source)
+        text = _text([value], self.source) if value is not None else ""
+        if name:
+            scope.texts[name] = text if scope.texts.get(name, text) == text else ""
 
     def visit_port(self, node: Node, scope: _Scope) -> None:
         declared, header = _declared_type(node), _child(node, "interface_port_header")
@@ -772,10 +850,19 @@ class _SvFile:
 
     def visit_parameter(self, node: Node, scope: _Scope) -> None:
         self.refer_types(scope.nid, _declared_type(node), "type", scope)
+        before = set(scope.texts)
         self.visit_children(node, scope)
+        in_header = node.type == "parameter_port_declaration" and _child(node, "local_parameter_declaration") is None
+        if in_header or node.type == "parameter_declaration" and scope.has_open_parameters:
+            scope.texts.update(dict.fromkeys(scope.texts.keys() - before, ""))  # an instance may override it
 
     def visit_value_parameter(self, node: Node, scope: _Scope) -> None:
         scope.add_variable(_ident(_child(node, *_SV_IDENTIFIERS), self.source))
+        value = _child(node, "constant_param_expression")
+        declaration = node.parent.parent if node.parent is not None else None
+        if value is not None and (self.source.startswith(b'"', value.start_byte)  # `VIF = "bus_vif"`
+                                  or self.is_string(_declared_type(declaration))):
+            self.note_text(node, value, scope)
         self.visit_children(node, scope)
 
     def visit_type_parameter(self, node: Node, scope: _Scope) -> None:
@@ -866,6 +953,15 @@ class _SvFile:
 
     def add_call(self, node: Node, how: str, callee: str, scope: _Scope,
                  receiver: list[str] | None = None, **extra: object) -> None:
+        arguments = _arguments(node)
+        if handed := self.handed(arguments):
+            extra["sv_handed"] = handed
+        if callee == "new" or how in _UVM_CALLS and _UVM_CALLS[how].fullmatch(callee):
+            text = f"({_text([arguments] if arguments is not None else [], self.source)})"
+            if callee != "new" or text != "()":  # `new("driver", this)`
+                extra["sv_arguments"] = text
+        elif how == "macro" and not handed:
+            return
         self.calls.append(({
             "caller_nid": scope.nid, "callee": callee, "language": "systemverilog", "sv_call": how,
             "source_file": self.str_path, "source_location": f"L{node.start_point[0] + 1}", **extra,
@@ -919,6 +1015,13 @@ class _SvFile:
                                  arguments_only=True)
             elif receiver := self.receiver(holder):
                 self.add_call(node, "member", name, scope, receiver)
+            elif single := re.fullmatch(r"(.+)::get(_type)?\(\)", _text([holder], self.source)):
+                # `uvm_factory::get().f()` is a call on the one uvm_factory, and
+                # `drv::get_type().create_object()` what drv::type_id::create() is.
+                if single[2] is None:
+                    self.add_call(node, "member", name, scope, sv_type=single[1], sv_fields=["get()"])
+                elif name in ("create_object", "create_component"):
+                    self.add_call(node, "static", "create", scope, sv_type=f"{single[1]}::type_id")
         self.visit_children(node, scope)
 
     def visit_array_method(self, node: Node, scope: _Scope) -> None:
@@ -964,8 +1067,35 @@ class _SvFile:
         for pattern, methods in _UVM_DECLARES.items():
             if pattern.fullmatch(name):
                 self.facts(scope.nid).setdefault("macro_methods", []).extend(methods)
+        if re.fullmatch(r"uvm_component(_param)?_utils(_begin)?", name):
+            self.facts(scope.nid)["is_component"] = True
+        first = _child(_child(node, "list_of_actual_arguments"), "actual_argument")
+        if first is not None and name == "uvm_declare_p_sequencer":
+            scope.add_variable("p_sequencer", _text([first], self.source))
+            for type_name, where, _ in _argument_refs(first, self.source):
+                self.refer(scope.nid, type_name, "references", where.start_point[0] + 1, scope, "field")
+        elif first is not None and _UVM_CALLS["macro"].fullmatch(name):
+            if receiver := self.object(first):
+                self.add_call(node, "macro", name, scope, receiver)
+        elif not name.startswith("uvm_"):
+            self.add_call(node, "macro", name, scope)
         if "_callbacks" not in name:  # `pre_send(1)` there is a method of the callback
             self.visit_children(node, scope)
+
+    def visit_assignment(self, node: Node, scope: _Scope) -> None:
+        """``ap = monitor.ap;`` hands a port on, much as ``monitor.ap.connect(ap);`` does."""
+        own = _text([node.children[0]], self.source).removeprefix("this.")
+        name = own.partition("[")[0]
+        owner = next((around for around in scope.outwards() if name in around.variables), scope)
+        if name in owner.texts:
+            owner.texts[name] = ""
+        if _UVM_PORT.match(owner.variables.get(name, "")) and (port := self.object(node.children[-1])):
+            self.add_call(node, "alias", "connect", scope, port, sv_arguments=f"({own})")
+        elif owner.variables.get(name, "").rstrip("[]") == "uvm_reg_field":  # `en = this.ctrl.en;` in a register block
+            path = [step for step in self.object(node.children[-1]) if step != "this"]
+            handles = self.facts(owner.nid).setdefault("handles", {})
+            handles[name] = path if handles.get(name, path) == path else []  # set twice, it could be either
+        self.visit_children(node, scope)
 
     def method_name(self, call: Node) -> str:
         """The name after the dot. `first`, `size` and the like come in a node of
@@ -974,6 +1104,35 @@ class _SvFile:
         while leaf is not None and leaf.child_count:
             leaf = leaf.children[0]
         return _ident(leaf, self.source)
+
+    def handed(self, arguments: Node | None) -> list[str]:
+        """The objects that a call hands on, as far as they are fields of others:
+        ``ral.ctrl`` in ``csr_wr(ral.ctrl, data)``. A plain name is left out.
+        Most of them are data, and in a register model the registers for its map."""
+        if arguments is None or not _FIELD.search(self.source, arguments.start_byte, arguments.end_byte):
+            return []
+        paths = [".".join(self.object(choice)) for argument in arguments.children
+                 if argument.type in ("expression", "actual_argument") for choice in self.choices(argument)]
+        return [path for path in paths if "." in path.removeprefix("this.")]
+
+    def choices(self, node: Node) -> Iterator[Node]:
+        """What an expression may stand for: ``sel ? ral.a : ral.b`` for either."""
+        while node.type != "primary" and node.child_count == 1:
+            node = node.children[0]
+        if node.type == "conditional_expression":
+            for choice in [child for child in node.children if child.type == "expression"][1:]:
+                yield from self.choices(choice)
+        elif node.type == "primary" and (inner := _child(
+                _child(node, "cast") or node, "mintypmax_expression", "expression")) is not None:
+            yield from self.choices(inner)  # in parentheses
+        else:
+            yield node
+
+    def object(self, node: Node) -> list[str]:
+        """The object that an expression names, as far as it is a path of fields."""
+        while node.type != "primary" and node.child_count == 1:
+            node = node.children[0]
+        return self.receiver(node)
 
     def receiver(self, node: Node) -> list[str]:
         """The object a method is called on, as far as it is a path of fields.

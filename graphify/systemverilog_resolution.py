@@ -40,6 +40,13 @@ _CONSTRUCTORS = frozenset({"constructor"})
 RANDOMIZE_HOOKS = ("pre_randomize", "post_randomize")
 
 
+# What a testbench uses of the UVM library without declaring it, for a scan
+# that does not have the library's source.
+_UVM_CLASSES = dict.fromkeys(("uvm_driver", "uvm_push_driver", "uvm_sequence"), {
+    "type_params": {"REQ": "uvm_sequence_item", "RSP": "REQ"}, "fields": {"req": "REQ", "rsp": "RSP"},
+})
+
+
 @dataclass(frozen=True, eq=False)
 class _Use:
     """A declaration as it is used somewhere, with what the type parameters
@@ -76,7 +83,7 @@ def _name(node: dict) -> str:
 def _split(text: str, separator: str) -> list[str]:
     """``text`` cut at every ``separator`` outside of brackets and strings."""
     parts, depth, start = [], 0, 0
-    for token in re.finditer(rf'"(?:\\.|[^"\\])*+"|[(\[{{)\]}}]|{re.escape(separator)}', text):
+    for token in re.finditer(rf'"(?:\\.|[^"\\])*+"|[(\[{{)\]}}]|::|{re.escape(separator)}', text):  # `::` is no `:`
         if token[0] == separator and not depth:
             parts.append(text[start:token.start()])
             start = token.end()
@@ -132,7 +139,7 @@ class _Design(Places):
             if _kind(node):
                 self.nodes[node["id"]] = node
                 self.sources[node["id"]] = str(node.get("source_file") or "")
-                self.facts[node["id"]] = node.get("_sv") or {}
+                self.facts[node["id"]] = node.get("_sv") or _UVM_CLASSES.get(node["label"], {})
         # Any language may be included: a C header with `define lines, say.
         self.files: set[str] = set()
         self.file_nodes: dict[tuple[str, ...], str] = {}  # path in the scan -> node id
@@ -331,6 +338,23 @@ class _Design(Places):
             scopes.extend(outer for outer in self.around(scope) if outer not in scopes)
         return tuple(found), certain
 
+    def constant(self, name: str, scope: str) -> str:
+        """The text of the string constant ``NAME`` or ``pkg::NAME`` as seen in ``scope``."""
+        place, _, name = name.rpartition("::")
+        found, _ = self.find_type(f"{place}::", partial(self.outside, scope=scope, kinds=_TYPES))
+        scopes = [use.nid for use in found] if place else [scope]
+        for current in scopes:
+            imports = self.imports.get(current, {}).items()
+            parts = [*(use.nid for use in self.lineage(self.own(current))[0]),
+                     *(package for wanted in (name, "*") for package, names in imports if wanted in names)]
+            for part in parts:
+                for inner in self.whole(part):
+                    if name in (texts := self.facts.get(inner, {}).get("texts", {})):
+                        return texts[name]
+                    parts += [package for package in self.exports.get(inner, ()) if package not in parts]
+            scopes += [outer for outer in self.around(current) if outer not in scopes]
+        return ""
+
     def near(self, use: _Use, name: str) -> _Found:
         """What the type ``name`` means in the head of a class or in a typedef:
         a type parameter, or what it means around the declaration."""
@@ -522,9 +546,14 @@ class _Design(Places):
         name = call["callee"]
         if call["sv_call"] == "bare":
             return "calls", self.visible(name, call["caller_nid"], _CALLABLES)
-        created = name == "new"
+        created, is_proxy = name == "new", False
+        *before, last = _split(call.get("sv_type", ""), "::")
+        if before and last == "type_id":
+            # `drv::type_id` is the UVM factory's proxy for drv. The macro that
+            # declares it names the class whose create() makes one.
+            call, created, is_proxy = {**call, "sv_type": "::".join(before)}, name == "create", True
         owners, certain = self.receiver(call)
-        found, sure = ((), certain) if created else self.members_of(owners, name, _CALLABLES, certain)
+        found, sure = ((), certain) if created or is_proxy else self.members_of(owners, name, _CALLABLES, certain)
         found = tuple(use for use in found if use.nid)
         if name == "sample" and not found:
             found = tuple(use for use in owners if _kind(self.nodes.get(use.nid)) == "covergroup")
@@ -592,7 +621,7 @@ def included_methods(design: _Design, edges: Iterable[dict]) -> Iterable[dict]:
 
 
 def resolve_systemverilog(per_file: list, all_nodes: list[dict], all_edges: list[dict],
-                          file_nodes: Iterable[dict], root: Path) -> None:
+                          file_nodes: Iterable[dict], root: Path) -> _Design:
     """Bind the stubs of names that another file declares, and add the calls.
     ``file_nodes`` may hold more than the file nodes of the scan."""
     design = _Design(all_nodes, all_edges, file_nodes, root)
@@ -654,7 +683,7 @@ def resolve_systemverilog(per_file: list, all_nodes: list[dict], all_edges: list
     ordinary: set[tuple[str, str]] = set()
     for result in per_file:
         for call in result.get("raw_calls") or ():
-            if "sv_call" not in call:
+            if call.get("sv_call") in (None, "macro", "builtin", "alias"):
                 continue
             for relation, (found, certain) in design.reached(call):
                 target, score = design.pick(found, certain, str(call["source_file"]))
@@ -681,3 +710,4 @@ def resolve_systemverilog(per_file: list, all_nodes: list[dict], all_edges: list
         if (edge["source"], edge["target"]) not in ordinary:
             edge["context"] = "super_call"
     all_edges.extend(calls)
+    return design
