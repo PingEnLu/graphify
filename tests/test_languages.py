@@ -5163,6 +5163,133 @@ def test_systemverilog_preserves_existing_module_extraction():
     assert "instantiates" in _relations(r)
 
 
+@pytest.mark.parametrize("instance", [
+    "leaf u_leaf (.a(x), .b);",
+    "leaf u_leaf (x, y);",
+    "for (genvar i = 0; i < 4; i++) begin : g leaf u_leaf (.a(x[i])); end",
+    "genvar i; generate for (i = 0; i < 4; i = i + 1) begin : g leaf u_leaf (.a(x[i])); end endgenerate",
+])
+def test_verilog_instances_in_all_their_forms(tmp_path, instance):
+    source = tmp_path / "top.v"
+    source.write_text(f"module top;\n  {instance}\nendmodule\n")
+    assert _edge_labels(extract_verilog(source), "instantiates") == {("top", "leaf")}
+
+
+@pytest.mark.parametrize("header", [
+    "module m;",
+    "module m ();",
+    "module m (.*);",
+    "module m (a, b); input a; output b;",
+    "module m (.a(x), .b(y)); input x; output y;",
+    "module m (a[3:0], b); input [3:0] a; output b;",
+    "module m (input logic a, output logic b);",
+    "module automatic m #(parameter W = 8) (input [W-1:0] a);",
+    "module m import bus_pkg::*; #(int W = 8) (bus_if.slave bus);",
+])
+def test_verilog_modules_by_their_headers(tmp_path, header):
+    source = tmp_path / "m.sv"
+    source.write_text(f"{header}\n  leaf u_leaf ();\nendmodule\n")
+    result = extract_verilog(source)
+    assert _edge_labels(result, "defines") == {(source.name, "m")}
+    assert _edge_labels(result, "instantiates") == {("m", "leaf")}
+
+
+@pytest.mark.parametrize("header", [
+    "module m (a[3:0], b);\n  input [3:0] a;\n  output b;",
+    "module m ({a, b});\n  input a, b;",
+    "module m (\n`ifdef USE_POWER_PINS\n  vdd,\n`endif\n  a);\n  input a;",
+    "`ifdef WIDE\nmodule m (input [7:0] a);\n`else\nmodule m (input a);\n`endif",
+])
+def test_verilog_module_that_is_not_one_node(tmp_path, header):
+    """The parser cannot read these headers. It puts the header, the body and
+    `endmodule` into different nodes, and not always into a `module_declaration`."""
+    source = tmp_path / "m.sv"
+    source.write_text(f"{header}\n  leaf u_leaf ();\n  task t; endtask\nendmodule\n"
+                      "function int f(); return 1; endfunction\n"
+                      "module n;\n  leaf_n u_leaf ();\nendmodule\n")
+    result = extract_verilog(source)
+    assert _edge_labels(result, "instantiates") == {("m", "leaf"), ("n", "leaf_n")}
+    owners = {child: parent for parent, child in _edge_labels(result, "contains")}
+    assert (owners["t"], owners["f"]) == ("m", source.name)
+
+
+@pytest.mark.parametrize("end", ["endmodule", "endmodule : m"])
+def test_verilog_module_with_a_broken_header_ends(tmp_path, end):
+    source = tmp_path / "m.sv"
+    source.write_text(f"module m (a[3:0], b);\n  input [3:0] a;\n  output b;\n  leaf u_leaf ();\n{end}\n"
+                      "function int f(); return 1; endfunction\n")
+    owners = {child: parent for parent, child in _edge_labels(extract_verilog(source), "contains")}
+    assert owners["f"] == source.name
+
+
+def test_verilog_extern_module_is_only_a_header(tmp_path):
+    source = tmp_path / "m.sv"
+    source.write_text("extern module m (input a);\nfunction int f(); return 1; endfunction\n")
+    assert _edge_labels(extract_verilog(source), "contains") == {(source.name, "f")}
+
+
+def test_verilog_module_goes_on_after_a_nested_one(tmp_path):
+    source = tmp_path / "m.sv"
+    source.write_text("module m (a[3:0], b);\n  input [3:0] a;\n  output b;\n"
+                      "  module inner (input x);\n    leaf_a u_a ();\n  endmodule\n  leaf_b u_b ();\nendmodule\n")
+    assert _edge_labels(extract_verilog(source), "instantiates") == {("inner", "leaf_a"), ("m", "leaf_b")}
+
+
+@pytest.mark.parametrize("assertion", [
+    "`ASSERT(Ack_A, req |-> ##5 ack)",
+    "`ASSERT(Done_A, $rose(a && (b || c)) |-> ##[1:5] (d\n    && e), clk_i, !rst_ni)",
+    "`ASSERT(Rsp_A, req |-> ##1 $past((gnt && (stall || flush)), 2), clk_i, !rst_ni)",
+    "`ASSERT(Ack_A, req |-> ##1 ack,  // 1) the next cycle\n    clk_i, !rst_ni)",
+    '`ASSERT_I(Ack_A, req |-> ##1 ack, "1) no ack")',
+    "// `ASSERT( needs prim_assert.sv\n  assert property (@(posedge a) req |-> ##1 ack);",
+])
+def test_verilog_assertion_macro_does_not_hide_its_module(tmp_path, assertion):
+    """The argument of a macro may be any text, and the grammar expects an expression."""
+    source = tmp_path / "m.sv"
+    source.write_text(f"module m (input a);\n  leaf_a u_a ();\n  {assertion}\n  leaf_b u_b (.a(a));\nendmodule\n")
+    assert _edge_labels(extract_verilog(source), "instantiates") == {("m", "leaf_a"), ("m", "leaf_b")}
+
+
+def test_verilog_macro_definition_with_a_delay_and_crlf_line_ends(tmp_path):
+    source = tmp_path / "m.sv"
+    source.write_bytes(b"""\
+module m (input a);
+`define CHECK(sig) \\
+  if (EN) begin \\
+    `ASSERT(Sig_A, \\
+      sig |-> ##1 sig) \\
+  end else begin \\
+    initial $display("off"); \\
+  end
+  leaf u_leaf (.a(a));
+endmodule
+""".replace(b"\n", b"\r\n"))
+    assert _edge_labels(extract_verilog(source), "instantiates") == {("m", "leaf")}
+
+
+def test_systemverilog_class_members_have_their_own_lines(tmp_path):
+    """They are found in the text without its comments."""
+    source = tmp_path / "drv.sv"
+    source.write_text("""\
+// SPDX-License-Identifier: Apache-2.0
+/* A driver
+ */
+class drv
+  extends base;
+  item m_item;  // the last one
+  /* sends
+     it */
+  task run(item it);
+  endtask
+  function void stop(int n); endfunction
+endclass
+""")
+    result = extract_verilog(source)
+    lines = {node["label"].strip(".()"): node["source_location"] for node in result["nodes"]}
+    assert (lines["drv"], lines["run"], lines["stop"]) == ("L4", "L9", "L11")
+    assert [e["source_location"] for e in result["edges"] if e.get("context") == "field"] == ["L6"]
+
+
 def test_systemverilog_instantiation_resolves_to_local_module():
     """`top` instantiating same-file `leaf` links to leaf's definition, not a
     bare-id phantom duplicate. The instantiation target used an unscoped id
