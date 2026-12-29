@@ -1195,6 +1195,28 @@ def _java_constructor_callers(
     ]
 
 
+def _verilog_partners(
+    targets: list[Path], deleted: "set[str]", code_files: list[Path], exclude: "set[Path]",
+) -> list[Path]:
+    """Every other (System)Verilog file, if one of them changed.
+
+    What a name means can depend on any file of the design: on the package that
+    includes the one it is used in, on the base class of a base class. These
+    names are bound together (``graphify.systemverilog_resolution``), so the
+    files are extracted together. The unchanged ones come from the cache.
+    """
+    from graphify.rcfile import effective_suffix
+    from graphify.systemverilog_resolution import SYSTEMVERILOG_SUFFIXES
+
+    changed = {os.path.abspath(p) for p in (*targets, *deleted)}
+    if not any(effective_suffix(p).lower() in SYSTEMVERILOG_SUFFIXES for p in changed):
+        return []
+    return [
+        p for p in code_files if effective_suffix(p).lower() in SYSTEMVERILOG_SUFFIXES
+        and (path := os.path.abspath(p)) not in changed and Path(path) not in exclude and p.is_file()
+    ]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -1214,7 +1236,8 @@ def _incremental_partners(
     (including package ``__init__.py`` submodules), importers of edited Python
     package initializers and their parent packages, then the JS/TS importers of
     any barrel among the widened set, so a barrel's colliding sibling and a
-    deleted partial's importers are both followed.
+    deleted partial's importers are both followed. A Verilog file anywhere among
+    them brings all others along.
     """
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
@@ -1261,9 +1284,14 @@ def _incremental_partners(
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
         )
+    verilog = _verilog_partners([*targets, *collision, *later], deleted, code_files, exclude)
+    if verilog:
+        verilog += _id_collision_partners(
+            [*targets, *collision, *later, *verilog], deleted, code_files, nodes, identity, root, exclude, edges,
+        )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *later):
+    for p in (*collision, *later, *verilog):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)

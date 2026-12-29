@@ -3,14 +3,18 @@
 One walk over a file's syntax tree collects its declarations and what they
 refer to. References are bound at the end of the walk, because a module, class
 or typedef may be used above the line that declares it. A name that another file
-may declare becomes a sourceless stub: an import, an included file or a base
-class can bring in a name that goes before the one this file declares.
+may declare becomes a sourceless stub: what it means depends on base classes and
+imported packages. That is decided by graphify.systemverilog_resolution, which
+reads what it needs besides the graph from the ``_sv`` entry of a node. Nothing
+here depends on another file, so the result can be cached for as long as this
+one does not change.
 """
 from __future__ import annotations
 
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import takewhile
 from pathlib import Path
 
 from tree_sitter import Node
@@ -188,6 +192,11 @@ def _line(node: Node) -> int:
     return node.start_point[0] + 1
 
 
+def _dims(node: Node) -> str:
+    """``[]`` for every array dimension written directly under ``node``."""
+    return "[]" * sum(child.type.endswith("dimension") for child in node.children)
+
+
 def _declared_type(node: Node | None) -> Node | None:
     """The ``data_type`` that a variable, net, port or function is declared with."""
     while node is not None and node.type != "data_type":
@@ -224,6 +233,18 @@ def _text(nodes: list[Node], source: bytes) -> str:
             word = _read_text(current, source)
             text += f" {word}" if text[-1:].isalnum() and word[:1].isalnum() else word
     return text
+
+
+def _type_text(node: Node | None, source: bytes) -> str:
+    """The type with its arguments, ``pkg::fifo#(item,.D(drv))``: what the type
+    parameters of the class stand for depends on them."""
+    if node is None or not _type_name(node, source):
+        return ""
+    if node.type in _SV_IDENTIFIERS:
+        return _ident(node, source)
+    named = list(takewhile(lambda child: child.type != ".", node.children))  # a modport follows the dot
+    return _text([child for child in named if child.type in (
+        "class_type", "class_scope", "parameter_value_assignment", "::", *_SV_IDENTIFIERS)], source).removesuffix("::")
 
 
 def _type_refs(node: Node | None, source: bytes) -> Iterator[tuple[str, Node, bool]]:
@@ -267,8 +288,9 @@ class _Scope:
     nid: str
     kind: str
     outer: "_Scope | None" = None
-    # The types in `#(type T = packet, int W = 8)` with their defaults, "" for none.
-    type_params: dict[str, str] = field(default_factory=dict)
+    # The names in `#(type T = packet, int W = 8)`, in order: a type with its
+    # default, "" for none, and a value with None.
+    type_params: dict[str, str | None] = field(default_factory=dict)
     types: dict[str, str] = field(default_factory=dict)  # class or typedef -> node id
     # Variables, ports, arguments and parameters, which `#(...)` may name as well.
     variables: set[str] = field(default_factory=set)
@@ -287,7 +309,8 @@ class _Scope:
             scope = scope.outer
 
     def is_type_param(self, name: str) -> bool:
-        return any(name.partition("::")[0] in scope.type_params for scope in self.outwards())
+        first = name.partition("::")[0]
+        return any(scope.type_params.get(first) is not None for scope in self.outwards())
 
 
 class _SvFile:
@@ -304,7 +327,6 @@ class _SvFile:
         self.scopes: dict[str, _Scope] = {}
         self.units: dict[tuple[bool, str], str] = {}  # (is a package, name) -> node id
         self.used_packages: set[tuple[str, str]] = set()
-        self.prototypes: set[str] = set()  # `extern` members whose body is not seen yet
         self.unread = 0  # line of the first declaration that the parser gave up on
         # Bound by finish(), when every declaration of the file is known.
         self.references: list[tuple[str, str, str, str | None, int, _Scope, dict]] = []
@@ -327,6 +349,7 @@ class _SvFile:
             "type_assignment": self.visit_type_parameter,
             "type_declaration": self.visit_typedef,
             "package_import_declaration": self.visit_import,
+            "package_export_declaration": self.visit_export,
             **dict.fromkeys(("include_compiler_directive", "block_comment"), self.visit_include),
             "bind_directive": self.visit_bind,
             "package_scope": self.visit_package_scope,
@@ -348,6 +371,10 @@ class _SvFile:
             node["metadata"] = {"language": "systemverilog", "kind": kind}
         self.by_id[nid] = node
         self.nodes.append(node)
+
+    def facts(self, nid: str) -> dict:
+        """What the resolution needs to know about a node besides the graph."""
+        return self.by_id[nid].setdefault("_sv", {})
 
     def add_edge(self, source: str, target: str, relation: str, line: int,
                  context: str | None = None, **extra: object) -> None:
@@ -387,7 +414,7 @@ class _SvFile:
         return nid
 
     def open_scope(self, nid: str, kind: str, outer: _Scope | None,
-                   type_params: dict[str, str] | None = None) -> _Scope:
+                   type_params: dict[str, str | None] | None = None) -> _Scope:
         # The `ifdef variants of one module share a node, and so a scope.
         return self.scopes.setdefault(nid, _Scope(nid, kind, outer, type_params or {}))
 
@@ -439,6 +466,8 @@ class _SvFile:
                     continue  # a constant of the class or package around it
             elif relation == "instantiates":
                 target = self.units.get((False, name)) or self.stub(name, "module")
+            elif relation == "imports":
+                target = self.stub(name, "file")
             else:
                 target = self.find_type(name, scope)
                 if target is None:
@@ -447,6 +476,9 @@ class _SvFile:
                     target = self.stub(name, "type")
             if target != source:
                 self.add_edge(source, target, relation, line, context, **extra)
+        for nid, scope in self.scopes.items():
+            if any(default is not None for default in scope.type_params.values()):
+                self.facts(nid)["type_params"] = scope.type_params
 
     # -- walking -------------------------------------------------------------
 
@@ -510,15 +542,17 @@ class _SvFile:
         inner.type_params |= self.type_params(_child(header, "parameter_port_list"))
         return inner
 
-    def type_params(self, ports: Node | None) -> dict[str, str]:
-        """The types declared by ``#(type T = packet, int W = 8)``."""
-        names: dict[str, str] = {}
+    def type_params(self, ports: Node | None) -> dict[str, str | None]:
+        """Names declared by ``#(type T = packet, int W = 8)``."""
+        names: dict[str, str | None] = {}
         stack = [ports] if ports is not None else []
         while stack:
             current = stack.pop()
             if current.type == "type_assignment":
                 names[_ident(current.child_by_field_name("name"), self.source)] = \
-                    _type_name(current.child_by_field_name("value"), self.source)
+                    _type_text(current.child_by_field_name("value"), self.source)
+            elif current.type == "param_assignment":
+                names[_ident(_child(current, *_SV_IDENTIFIERS), self.source)] = None
             else:
                 stack.extend(reversed(current.children))
         return names
@@ -551,8 +585,11 @@ class _SvFile:
             if (is_macro := previous.type == "ERROR") or inner.is_type_param(base_name):
                 # The user of the class decides what it extends. Without a word
                 # from them that is the parameter's default.
-                base_name = "" if is_macro else inner.type_params.get(base_name, "")
+                self.facts(nid)["has_open_base"] = True
+                base_name = "" if is_macro else (inner.type_params.get(base_name) or "").partition("#")[0]
                 extra = {"confidence": "INFERRED", "confidence_score": 0.85}
+            elif "#" in (text := _type_text(base, self.source)):
+                self.facts(nid).setdefault("bases", {})[base_name.rpartition("::")[2]] = text
             inner.is_open = True
             implements = base.type == "interface_class_type" and not is_interface
             self.refer(nid, base_name, "implements" if implements else "inherits", line, scope, **extra)
@@ -569,6 +606,11 @@ class _SvFile:
         nid = self.declare(name, "typedef", scope, _line(node))
         is_struct = _child(declared, "struct_union") is not None
         self.refer_types(nid, declared, "field" if is_struct else "type", scope)
+        if not _dims(node) and (alias := _type_text(declared, self.source)):
+            alias = "virtual " * (_child(declared, "virtual") is not None) + alias
+            # The `ifdef and the `else variant may disagree: then it is no alias.
+            if self.facts(nid).setdefault("alias", alias) != alias:
+                self.facts(nid)["alias"] = ""
 
     def visit_item(self, node: Node, scope: _Scope) -> None:
         owner = self.owner(node, scope)
@@ -589,9 +631,8 @@ class _SvFile:
     def note_prototype(self, node: Node, nid: str) -> None:
         """An ``extern`` member's node points at its body once that is seen."""
         if node.type.endswith("_prototype"):
-            self.prototypes.add(nid)
-        elif nid in self.prototypes:
-            self.prototypes.remove(nid)
+            self.facts(nid)["is_prototype"] = True
+        elif self.by_id[nid].get("_sv", {}).pop("is_prototype", False):
             self.by_id[nid]["source_location"] = f"L{_line(node)}"
 
     def visit_callable(self, node: Node, scope: _Scope) -> None:
@@ -658,21 +699,35 @@ class _SvFile:
     def visit_type_parameter(self, node: Node, scope: _Scope) -> None:
         default = node.child_by_field_name("value")
         scope.type_params.setdefault(_ident(node.child_by_field_name("name"), self.source),
-                                     _type_name(default, self.source))
+                                     _type_text(default, self.source))
         self.refer_types(scope.nid, default, "type", scope)
         self.visit_children(node, scope)
 
     def visit_import(self, node: Node, scope: _Scope) -> None:
         for item in node.children:
             if item.type == "package_import_item":
-                package = _ident(_child(item, *_SV_IDENTIFIERS), self.source)
+                package, *names = (_ident(n, self.source) for n in item.children if n.type in _SV_IDENTIFIERS)
                 self.refer(scope.nid, package, "imports_from", node.start_point[0] + 1, scope, "import")
+                imported = self.facts(scope.nid).setdefault("imports", {}).setdefault(package, [])
+                imported.append(names[0] if names else "*")
                 scope.is_open = self.scopes[scope.nid].is_open = True
 
+    def visit_export(self, node: Node, scope: _Scope) -> None:
+        """``export pkg::*;``: whoever imports this package sees pkg through it."""
+        exported = [_ident(_child(item, *_SV_IDENTIFIERS), self.source) or "*" for item in node.children
+                    if item.type in ("package_import_item", "*::*")]
+        self.facts(scope.nid).setdefault("exports", []).extend(exported)
+
     def visit_include(self, node: Node, scope: _Scope) -> None:
-        """`include pastes a file into the scope it is written in, with all that it declares."""
-        if re.match(r'(?:`|/\*\x01)include\s*(?:"[^"]+"|<[^>]+>)', _read_text(node, self.source)):
-            scope.is_open = self.scopes[scope.nid].is_open = True
+        """`include pastes a file into the scope it is written in, so that scope
+        is the source of the edge: a class file is part of its package."""
+        named = re.match(r'(?:`|/\*\x01)include\s*("[^"]+"|<[^>]+>)', _read_text(node, self.source))
+        if named is None:
+            return  # a comment, or `include `PATH_MACRO
+        file_name = named[1].strip('"').strip()
+        scope.is_open = self.scopes[scope.nid].is_open = True
+        self.refer(scope.nid, file_name, "imports", node.start_point[0] + 1, scope, "import",
+                   metadata={"raw_include": file_name})
 
     def add_instances(self, node: Node, name: str, parent: str, scope: _Scope, context: str | None = None) -> None:
         """An edge for each instance in ``fifo u_rx (...), u_tx (...);``."""
@@ -725,8 +780,8 @@ class _SvFile:
 
 def extract_verilog(path: Path) -> dict:
     """Extract modules, interfaces, packages, classes, functions, tasks and
-    typedefs from a .v/.sv file, with the instances, imports, inheritance and
-    type references between them."""
+    typedefs from a .v/.sv file, with the instances, imports, includes,
+    inheritance and type references between them."""
     parser, error = _get_parser("tree_sitter_systemverilog", "language")
     if parser is None:
         return {"nodes": [], "edges": [], "error": error}

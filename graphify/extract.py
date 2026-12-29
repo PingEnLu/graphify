@@ -38,6 +38,7 @@ from .pascal_class_resolution import resolve_pascal_base_classes
 from .dfm_resolution import resolve_dfm_handlers
 from .pascal_resolution import resolve_pascal_inherited_calls
 from .pascal_singleton_resolution import resolve_pascal_singleton_calls
+from .systemverilog_resolution import SYSTEMVERILOG_SUFFIXES, resolve_systemverilog
 from .cpp_resolution import CppTypeLookup
 from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_mentions
 
@@ -5865,6 +5866,8 @@ def _rewire_unique_stub_nodes(
             continue
         if node.get("_cpp_std"):
             continue  # the standard library's own type: never a project symbol (#5219)
+        if (node.get("metadata") or {}).get("language") == "systemverilog":
+            continue  # bound by scope instead: graphify.systemverilog_resolution
         stubs.append(node)
     # A stub whose id a definition already holds is that definition: an incremental
     # run sees both when the definition sits in an unchanged file. Rewiring it by
@@ -14536,7 +14539,9 @@ def extract(
             been extracted together.
     """
     paths = [Path(p) for p in paths]
-    _refresh = frozenset(os.path.abspath(p) for p in (refresh_paths or ()))
+    # What is cached of a Verilog file depends on no other file.
+    _refresh = frozenset(os.path.abspath(p) for p in (refresh_paths or ())
+                         if effective_suffix(p).lower() not in SYSTEMVERILOG_SUFFIXES)
     if resolution_context_nodes:
         # Persisted C# method labels carry their owner (#4883); the resolvers
         # match the bare `.Name()` form a fresh extraction produces.
@@ -15951,6 +15956,18 @@ def extract(
     except Exception as exc:
         import logging
         logging.getLogger(__name__).warning("C include resolution failed, skipping: %s", exc)
+
+    # SystemVerilog names and calls. Not one of run_language_resolvers: in an
+    # incremental run those get a copy of the node list, and a stub that is
+    # bound here has to disappear from the graph.
+    if any(effective_suffix(p).lower() in SYSTEMVERILOG_SUFFIXES for p in paths):
+        try:
+            resolve_systemverilog(per_file, all_nodes, all_edges, resolution_nodes, root)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("SystemVerilog resolution failed, skipping: %s", exc)
+        for node in all_nodes:
+            node.pop("_sv", None)
 
     # Build evidence index from import edges so cross-file calls backed by an
     # explicit import statement can be promoted from INFERRED to EXTRACTED.
