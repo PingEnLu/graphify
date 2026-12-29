@@ -372,6 +372,7 @@ class _SvFile:
         self.scopes: dict[str, _Scope] = {}
         self.units: dict[tuple[bool, str], str] = {}  # (is a package, name) -> node id
         self.used_packages: set[tuple[str, str]] = set()
+        self.foreign: list[tuple[str, str, str, str]] = []  # scope, name, import or export, name in C
         self.asserted = {name.decode() for name in _SV_ASSERTED.findall(source)}
         self.unread = 0  # line of the first declaration that the parser gave up on
         # Bound by finish(), when every declaration of the file is known.
@@ -400,6 +401,7 @@ class _SvFile:
             "package_export_declaration": self.visit_export,
             **dict.fromkeys(("include_compiler_directive", "block_comment"), self.visit_include),
             "bind_directive": self.visit_bind,
+            "dpi_import_export": self.visit_dpi,
             "subroutine_call": self.visit_call,
             "array_manipulation_call": self.visit_array_method,
             **dict.fromkeys(("sequence_instance", "property_instance"), self.visit_assertion_use),
@@ -532,6 +534,10 @@ class _SvFile:
                     target = self.stub(name, "type")
             if target != source:
                 self.add_edge(source, target, relation, line, context, **extra)
+        for scope_nid, name, direction, c_name in self.foreign:
+            nid = self.claim_id(_make_id(scope_nid, name), "callable", scope_nid, name)
+            if nid in self.by_id:
+                self.by_id[nid]["metadata"][direction] = c_name
         for call, receiver, scope in self.calls:
             if receiver and not self.type_receiver(call, receiver, scope):
                 call["sv_call"] = "builtin"
@@ -936,6 +942,16 @@ class _SvFile:
             parent = self.units.get((False, target)) or self.stub(target, "module")
         self.add_instances(instance, _ident(instance.child_by_field_name("instance_type"), self.source),
                            parent, scope, "bind")
+
+    def visit_dpi(self, node: Node, scope: _Scope) -> None:
+        """``import "DPI-C" c_f = function void f();`` calls ``c_f`` of C, and
+        ``export "DPI-C" c_g = function g;`` lets C call ``g`` as ``c_g``."""
+        declared = _child(_child(node, "dpi_function_proto", "dpi_task_proto"), "function_prototype", "task_prototype")
+        name = _ident(declared.child_by_field_name("name") if declared else _child(node, *_SV_IDENTIFIERS), self.source)
+        c_name = _child(node, "c_identifier")
+        self.foreign.append((scope.nid, name, "dpi_import" if declared else "dpi_export",
+                             _read_text(c_name, self.source) if c_name else name))
+        self.visit_children(node, scope)
 
     def visit_package_scope(self, node: Node, scope: _Scope) -> None:
         """``pkg::WIDTH`` in an expression. Constants are not in the graph, so

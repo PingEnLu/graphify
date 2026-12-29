@@ -1196,23 +1196,32 @@ def _java_constructor_callers(
 
 
 def _verilog_partners(
-    targets: list[Path], deleted: "set[str]", code_files: list[Path], exclude: "set[Path]",
+    targets: list[Path], deleted: "set[str]", code_files: list[Path], exclude: "set[Path]", nodes: list[dict],
+    identity: "Callable[[str], str | None]",
 ) -> list[Path]:
-    """Every other (System)Verilog file, if one of them changed.
+    """Every other (System)Verilog file, if one of them changed, and the C files
+    if that one has a function for them to call, or had one.
 
     What a name means can depend on any file of the design: on the package that
     includes the one it is used in, on the base class of a base class. These
     names are bound together (``graphify.systemverilog_resolution``), so the
     files are extracted together. The unchanged ones come from the cache.
     """
+    from graphify.dpi_resolution import C_SUFFIXES
     from graphify.rcfile import effective_suffix
     from graphify.systemverilog_resolution import SYSTEMVERILOG_SUFFIXES
 
     changed = {os.path.abspath(p) for p in (*targets, *deleted)}
-    if not any(effective_suffix(p).lower() in SYSTEMVERILOG_SUFFIXES for p in changed):
+    verilog = [p for p in changed if effective_suffix(p).lower() in SYSTEMVERILOG_SUFFIXES]
+    if not verilog:
         return []
+    known = {identity(p) for p in verilog}
+    exports = any(re.search(rb'\bexport\s+"DPI', Path(p).read_bytes()) for p in verilog if os.path.isfile(p)) or any(
+        "dpi_export" in (node.get("metadata") or {}) and identity(str(node.get("source_file") or "")) in known
+        for node in nodes)
+    suffixes = SYSTEMVERILOG_SUFFIXES | (C_SUFFIXES if exports else frozenset())
     return [
-        p for p in code_files if effective_suffix(p).lower() in SYSTEMVERILOG_SUFFIXES
+        p for p in code_files if effective_suffix(p).lower() in suffixes
         and (path := os.path.abspath(p)) not in changed and Path(path) not in exclude and p.is_file()
     ]
 
@@ -1284,7 +1293,7 @@ def _incremental_partners(
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
         )
-    verilog = _verilog_partners([*targets, *collision, *later], deleted, code_files, exclude)
+    verilog = _verilog_partners([*targets, *collision, *later], deleted, code_files, exclude, nodes, identity)
     if verilog:
         verilog += _id_collision_partners(
             [*targets, *collision, *later, *verilog], deleted, code_files, nodes, identity, root, exclude, edges,
@@ -4386,11 +4395,16 @@ def _rebuild_code_inner(
                                 "full_name",
                                 "accepted_arities",
                                 "namespace",
+                                # The name that a SystemVerilog function has in C.
+                                "dpi_import",
+                                "dpi_export",
                             )
                             if key in metadata
                         }
                         if fwd_metadata:
                             ctx_node["metadata"] = fwd_metadata
+                        if "dpi_import" in fwd_metadata:
+                            ctx_node["source_location"] = node.get("source_location")
                     resolution_context_nodes.append(ctx_node)
                 # #2437: the member-call resolvers map receiver type -> owning
                 # class -> method through contains/method edges; hand over the

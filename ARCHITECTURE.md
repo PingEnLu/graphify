@@ -700,6 +700,11 @@ test overrides the class of a component, both classes are found. A register has 
 UVM prints: `uart_reg_block.ctrl`. The last part alone, `u_fifo` or `ctrl`, will do if no
 symbol is called that. The answer is about the module or class, and so about every instance.
 
+`import "DPI-C"` and `export "DPI-C"` join SystemVerilog and C or C++: a `calls` edge with
+the context `dpi` leads from an imported function to the C function that it names, and from
+C code that calls an exported function to its SystemVerilog declaration. These names are
+global, so a single match is `EXTRACTED`; of several the nearest directory has it, with 0.75.
+
 Graphs built before these rules keep the old nodes and edges of unchanged Verilog files:
 rebuild them with `graphify extract . --code-only --force`.
 
