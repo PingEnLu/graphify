@@ -639,6 +639,13 @@ project that holds a library twice it is often wrong. What is found through a pa
 that was chosen in this way has 0.85. A tie keeps a sourceless stub. After a change to
 one Verilog file all of them are bound again, from the AST cache.
 
+SystemVerilog calls follow the declared types of the fields, arrays and type parameters
+on their way (`m_env.agents[0].cfg.reset()`). On an object they are `INFERRED` with 0.85:
+its class may be derived from the declared one. So is a call that leaves a class with a
+base class outside the scan, which may declare that function too. `super.f()` has the
+context `super_call`, since it never runs an override of `f`. `randomize()` runs
+`pre_randomize()` and `post_randomize()`. What a function returns is not followed.
+
 Graphs built before these rules keep the old nodes and edges of unchanged Verilog files:
 rebuild them with `graphify extract . --code-only --force`.
 
