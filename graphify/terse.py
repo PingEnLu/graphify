@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path, PurePosixPath
 
 # Reuse the same exit codes as query/path/explain so callers can script on them.
@@ -105,8 +106,9 @@ class TerseGraph:
     callee) without any canonicalization to undo.
     """
 
-    def __init__(self, raw: dict, root: Path):
+    def __init__(self, raw: dict, root: Path, out_dir: "Path | None" = None):
         self.root = root
+        self.out_dir = out_dir
         self.nodes: dict[str, dict] = {}
         for n in raw.get("nodes") or []:
             nid = n.get("id")
@@ -182,7 +184,7 @@ def load_graph(graph_path: str) -> "TerseGraph | tuple[None, str]":
     except Exception as exc:  # noqa: BLE001 - surface any parse failure terse-style
         return None, f"error: could not load graph: {exc}"
     root = graph_root_for(gp)
-    return TerseGraph(raw, root)
+    return TerseGraph(raw, root, gp.parent)
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +415,8 @@ def _run_rg(
     cmd = ["rg", "--no-heading", "-n", "--null", "--no-messages"]
     for g in (glob,) if isinstance(glob, str) else (glob or ()):
         cmd += ["-g", g]
-    cmd += ["--", pattern, "."]
+    # graph.json is a single line with the label of every symbol, so it always matched.
+    cmd += ["-g", "!graphify-out/", "--", pattern, "."]
     try:
         proc = subprocess.run(
             cmd,
@@ -559,6 +562,14 @@ def _caller_rows(
     return rows
 
 
+def _full_name(node: dict, cls: "str | None") -> str:
+    """``Reader.close`` or ``io.py:close``, as the commands take it."""
+    symbol = _symbol_of_label(node["label"])
+    if "." in symbol or "::" in symbol:
+        return symbol
+    return f"{cls}.{symbol}" if cls else f"{_basename(node['source_file'])}:{symbol}"
+
+
 def _exported_name(graph: TerseGraph, source_file: str, name: str) -> str:
     """What C calls the Verilog function or task by, or ``""`` if its file does not export it."""
     found = re.search(
@@ -594,7 +605,8 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
 
     # rg cross-check over the target's language (non-optional: the graph
     # under-reports callers). Exclude the call sites the graph already has and the
-    # definition lines themselves; whatever remains is a graph miss.
+    # definition lines themselves; whatever remains is a graph miss. rg finds every
+    # symbol of this name, so what the graph knows about the others counts too.
     sym = _symbol_of_label(_parse_name(name)[1])
     sym_simple = _simple(sym)
     target_sf = str(node.get("source_file") or "")
@@ -602,8 +614,13 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     glob = _EXT_TO_GLOB.get(ext)
     if any(f.endswith(_SV_SUFFIXES) for f, _ln in graph_sites):
         glob = _SV_GLOBS  # also for a module whose own definition the grammar could not read
+    is_hdl = glob == _SV_GLOBS
+    out_dir = graph.out_dir
+    if out_dir and out_dir != graph.root and out_dir.is_relative_to(graph.root):
+        own = re.sub(r"[*?[{}]", r"[\g<0>]", out_dir.relative_to(graph.root).as_posix())
+        glob = (*(glob or ()), f"!/{own}/")
     hits = _run_rg(sym_simple, graph.root, glob)
-    if hits is not None and glob == _SV_GLOBS and (c_name := _exported_name(graph, target_sf, sym_simple)):
+    if hits is not None and is_hdl and (c_name := _exported_name(graph, target_sf, sym_simple)):
         in_c = _run_rg(c_name, graph.root, _C_CPP_GLOBS)
         hits = None if in_c is None else hits + in_c
     if hits is None:
@@ -618,13 +635,37 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
         (_norm_path(n.get("source_file")), _loc_to_int(n.get("source_location")))
         for n in resolve(graph, name)
     }
+    # A node without a file stands for "one of these, or another", so it is left out,
+    # and so is the `Reader` that Java's `new Reader() {...}` makes.
+    outside = [n for n in graph.nodes.values() if str(n.get("label")).endswith(f"::{sym_simple}()")]
+    namesakes = {str(n["id"]): n for n in resolve(graph, sym_simple) + outside
+                 if n.get("source_file") and not n.get("_java_anonymous")}
+    functions = {nid: n for nid, n in namesakes.items() if str(n.get("label")).endswith("()")}
+    declared = def_sites | {(_norm_path(n["source_file"]), _loc_to_int(n.get("source_location")))
+                            for n in functions.values()}
+    # The edge from reader.cpp has the line of `void Reader::close() {`, and the one from a
+    # class in TypeScript those of all overloads.
+    declared.update(site for e in graph.links if e.get("relation") in ("contains", "method")
+                    and graph.edge_tgt(e) in functions for site in _edge_sites(e))
+    owners = {graph.edge_tgt(e): graph.edge_src(e) for e in graph.links if e.get("relation") == "method"}
+    called: dict[tuple[str, int | None], set[str]] = {}
+    for e in graph.links:
+        back = e.get("reverse_call")  # the other half of a mutual call
+        for nid, call in (graph.edge_tgt(e), e), (graph.edge_src(e), back):
+            if nid in namesakes and e.get("relation") == "calls" and isinstance(call, dict):
+                for site in _edge_sites(call):
+                    # C# ties `new Reader(1)` to the class and to its constructor.
+                    called.setdefault(site, set()).add(owners[nid] if owners.get(nid) in namesakes else nid)
+    use = re.compile(rf"\b{re.escape(sym_simple)}\s*\(")
+    # The definition keyword line, even if the node had no recorded line.
+    definition = re.compile(
+        r"((def|fun|func|function|fn|public|private|protected|internal|static|override)[\s*][^=({;]*"
+        r"|func\s*\([^)]*\)\s*"  # func (r *Reader) Close() {
+        r"|.*\b(class|record|struct)\s+)" + use.pattern)
     misses: list[tuple[str, int, str]] = []
+    others: list[set[str]] = []
     for f, ln, text in hits:
-        if (f, ln) in graph_sites or (f, ln) in def_sites:
-            continue
-        # Skip the definition keyword line even if the node had no recorded line.
-        if re.match(r"\s*(def|func|function|fn|public|private|static).*\b"
-                    + re.escape(sym_simple) + r"\s*\(", text):
+        if (f, ln) in graph_sites:
             continue
         if f.endswith(_SV_SUFFIXES) and (
             re.search(r"\b(module|interface|program|class|virtual|extends|typedef)\s+(\w+::)?"
@@ -633,7 +674,21 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
             or "(" not in text and graph.source_line(f, ln + 1).startswith(")")
         ):
             continue
-        misses.append((f, ln, text))
+        # `void close() { inner.close(); }` declares one and calls another.
+        known = called.get((f, ln), set())
+        is_declared = (f, ln) in declared or definition.match(text)
+        if max(1, len(use.findall(text))) > len(known) + bool(is_declared):
+            misses.append((f, ln, text))
+        elif known:
+            others.append(known)
+    if others:
+        lines = Counter(_full_name(namesakes[nid], graph.nodes.get(owners.get(nid, ""), {}).get("label"))
+                        for known in others for nid in known)
+        ranked = sorted(lines.items(), key=lambda line: (-line[1], line[0]))
+        names = [f"{other} ({count})" for other, count in ranked[:5]]
+        more = f" and {len(lines) - 5} more" if len(lines) > 5 else ""
+        print(f"note: {len(others)} more call line(s) lead to another {sym_simple}: "
+              f"{', '.join(names)}{more}", file=out)
     if not misses:
         print("rg agrees", file=out)
     else:
